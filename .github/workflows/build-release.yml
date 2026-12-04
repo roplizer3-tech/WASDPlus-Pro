@@ -84,10 +84,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = if (Test-Path 'src-tauri\target\release\wasdplus-pro.exe') { 'src-tauri\target\release\wasdplus-pro.exe' } else { 'src-tauri\target\release\WASDPlusPro.exe' }
           if (-not (Test-Path $exe)) { throw "Built Tauri binary not found" }
+          $jsAsset = (Get-ChildItem 'ui\dist\assets\index-*.js' | Select-Object -First 1).Name
           $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
-          $hasTauriLocalhost = $raw.Contains('tauri.localhost')
-          Write-Output "Built binary: $exe ($((Get-Item $exe).Length) bytes) | Has tauri.localhost: $hasTauriLocalhost"
-          if (-not $hasTauriLocalhost) { throw "Release binary missing Tauri custom-protocol (tauri.localhost)!" }
+          $hasEmbeddedJs = [bool]($jsAsset -and $raw.Contains($jsAsset))
+          Write-Output "Built binary: $exe ($((Get-Item $exe).Length) bytes) | Embedded ${jsAsset}: $hasEmbeddedJs"
+          if (-not $hasEmbeddedJs) { throw "Release binary missing embedded frontendDist asset ($jsAsset)!" }
 
       - name: Assemble Release Bundle & Package ZIP + Setup EXE
         shell: pwsh
