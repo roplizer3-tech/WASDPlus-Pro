@@ -171,6 +171,12 @@ export function GamingViewport() {
     const uFs = listen('hotkey-fullscreen', () => {
       toggleFullscreen();
     });
+    const uMouse = listen<import('../types/wasd').MouseSettings>('mouse-settings-updated', (e) => {
+      const st = useAppStore.getState();
+      st.setPrefs({ ...st.prefs, mouse: e.payload });
+      const strength = (e.payload.recoilScopeY ?? e.payload.recoilAssist ?? 0).toFixed(1);
+      st.showToast(`Recoil ${e.payload.recoilEnabled ? `ON (${strength})` : 'OFF'}`);
+    });
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -180,6 +186,7 @@ export function GamingViewport() {
       uHud.then((f) => f());
       uSnap.then((f) => f());
       uFs.then((f) => f());
+      uMouse.then((f) => f());
     };
   }, []);
 
@@ -287,8 +294,12 @@ export function GamingViewport() {
               {prefs.mic.muted
                 ? 'Muted'
                 : micTelemetry.serverRunning
-                ? micTelemetry.androidSocketConnected
-                  ? 'USB Live ✓'
+                ? micTelemetry.duplexPlaybackActive
+                  ? micTelemetry.audioMode === 3
+                    ? 'USB Duplex PUBG ✓'
+                    : 'USB Duplex ✓'
+                  : micTelemetry.androidSocketConnected
+                  ? 'USB Mic ✓'
                   : 'Waiting'
                 : micTelemetry.statusMessage.slice(0, 18)}
             </span>
@@ -395,51 +406,161 @@ export function GamingViewport() {
 
           {/* In-Game Quick Control Deck Popover */}
           {quickPanel && (
-            <div className="absolute top-3 end-3 z-40 w-72 esports-card p-4 space-y-3 text-xs shadow-2xl border border-cyan-400/40 bg-slate-950/95">
+            <div className="absolute top-3 end-3 z-40 w-80 esports-card p-4 space-y-2.5 text-xs shadow-2xl border border-cyan-400/40 bg-slate-950/95 max-h-[82vh] overflow-y-auto">
               <div className="font-bold text-cyan-300 flex items-center justify-between">
                 <span>لوحة الضبط السريع أثناء اللعب</span>
                 <button onClick={() => setQuickPanel(false)} className="text-slate-400 hover:text-white cursor-pointer">✕</button>
               </div>
-              <label className="block space-y-1">
-                <span>صوت اللعبة: {Math.round(prefs.audio.gameVolume * 100)}%</span>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span>حساسية X: {prefs.mouse.sensitivityX.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={3.5}
+                    step={0.05}
+                    value={prefs.mouse.sensitivityX}
+                    onChange={(e) => savePreferences({ ...prefs, mouse: { ...prefs.mouse, sensitivityX: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span>حساسية Y: {prefs.mouse.sensitivityY.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={3.5}
+                    step={0.05}
+                    value={prefs.mouse.sensitivityY}
+                    onChange={(e) => savePreferences({ ...prefs, mouse: { ...prefs.mouse, sensitivityY: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span>سلاسة الماوس: {Math.round((prefs.mouse.smoothing ?? 0.15) * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.65}
+                    step={0.05}
+                    value={prefs.mouse.smoothing ?? 0.15}
+                    onChange={(e) => savePreferences({ ...prefs, mouse: { ...prefs.mouse, smoothing: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span>سكوب ADS: {prefs.mouse.adsMultiplier.toFixed(2)}</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={1.5}
+                    step={0.05}
+                    value={prefs.mouse.adsMultiplier}
+                    onChange={(e) => savePreferences({ ...prefs, mouse: { ...prefs.mouse, adsMultiplier: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+              </div>
+              <div className="border-t border-white/10 pt-2 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-amber-300">مانع الارتداد (F6)</span>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    Scope {(prefs.mouse.recoilScopeY ?? 3.5).toFixed(1)} | [ / ]
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: 'off', label: 'OFF', enabled: false, scope: 0, hip: 0 },
+                      { id: 'smg', label: 'SMG', enabled: true, scope: 2.0, hip: 1.0 },
+                      { id: 'm416', label: 'M416', enabled: true, scope: 3.5, hip: 1.5 },
+                      { id: 'ak762', label: 'AKM', enabled: true, scope: 5.5, hip: 2.5 },
+                    ] as const
+                  ).map((wp) => {
+                    const active = wp.id === 'off' ? !prefs.mouse.recoilEnabled : (prefs.mouse.recoilEnabled && prefs.mouse.recoilPreset === wp.id);
+                    return (
+                      <button
+                        key={wp.id}
+                        onClick={() =>
+                          savePreferences({
+                            ...prefs,
+                            mouse: {
+                              ...prefs.mouse,
+                              recoilEnabled: wp.enabled,
+                              recoilPreset: wp.id,
+                              recoilScopeY: wp.id === 'off' ? (prefs.mouse.recoilScopeY ?? 3.5) : wp.scope,
+                              recoilHipY: wp.id === 'off' ? (prefs.mouse.recoilHipY ?? 1.5) : wp.hip,
+                              recoilAssist: wp.id === 'off' ? (prefs.mouse.recoilScopeY ?? 3.5) : wp.scope,
+                            },
+                          })
+                        }
+                        className={`py-1 rounded font-bold border cursor-pointer ${
+                          active ? 'bg-amber-500/25 border-amber-400 text-amber-200' : 'bg-white/5 border-white/10 text-slate-300'
+                        }`}
+                      >
+                        {wp.label}
+                      </button>
+                    );
+                  })}
+                </div>
                 <input
                   type="range"
                   min={0}
-                  max={1.5}
-                  step={0.05}
-                  value={prefs.audio.gameVolume}
-                  onChange={(e) => savePreferences({ ...prefs, audio: { ...prefs.audio, gameVolume: Number(e.target.value) } })}
-                  className="w-full"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span>تضخيم المايك (USB): {prefs.mic.gain.toFixed(1)}x</span>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={4.0}
-                  step={0.1}
-                  value={prefs.mic.gain}
-                  onChange={(e) => savePreferences({ ...prefs, mic: { ...prefs.mic, gain: Number(e.target.value) } })}
-                  className="w-full"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span>حساسية الماوس X/Y: {prefs.mouse.sensitivityX.toFixed(2)}</span>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={3.5}
-                  step={0.05}
-                  value={prefs.mouse.sensitivityX}
+                  max={12}
+                  step={0.2}
+                  value={prefs.mouse.recoilScopeY ?? 3.5}
                   onChange={(e) => {
                     const v = Number(e.target.value);
-                    savePreferences({ ...prefs, mouse: { ...prefs.mouse, sensitivityX: v, sensitivityY: v } });
+                    savePreferences({
+                      ...prefs,
+                      mouse: { ...prefs.mouse, recoilEnabled: v > 0, recoilPreset: 'custom', recoilScopeY: v, recoilAssist: v },
+                    });
                   }}
                   className="w-full"
                 />
-              </label>
-              <div className="flex flex-wrap gap-2 pt-1">
+              </div>
+              <div className="grid grid-cols-2 gap-2 border-t border-white/10 pt-2">
+                <label className="block space-y-1">
+                  <span>صوت اللعبة: {Math.round(prefs.audio.gameVolume * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={prefs.audio.gameVolume}
+                    onChange={(e) => savePreferences({ ...prefs, audio: { ...prefs.audio, gameVolume: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span>تضخيم المايك: {prefs.mic.gain.toFixed(1)}x</span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={4.0}
+                    step={0.1}
+                    value={prefs.mic.gain}
+                    onChange={(e) => savePreferences({ ...prefs, mic: { ...prefs.mic, gain: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+              </div>
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                <button
+                  onClick={async () => {
+                    try {
+                      const ok = await invoke<boolean>('relock_game_audio');
+                      showToast(ok ? 'تم قفل صوت ومايك اللعبة على USB ✓' : 'تم إعادة ربط المايك (صوت scrcpy)');
+                    } catch (e) {
+                      showToast(String(e));
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg border bg-cyan-500/20 border-cyan-400/50 text-cyan-200 font-semibold cursor-pointer"
+                >
+                  إعادة ربط صوت ومايك اللعبة
+                </button>
                 <button
                   onClick={() => savePreferences({ ...prefs, mic: { ...prefs.mic, aiDenoise: !prefs.mic.aiDenoise } })}
                   className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
@@ -459,7 +580,7 @@ export function GamingViewport() {
                     dimPhone ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200' : 'bg-white/5 border-white/10'
                   }`}
                 >
-                  <Moon className="w-3 h-3" /> تعتيم الهاتف 1%
+                  <Moon className="w-3 h-3" /> تعتيم 1%
                 </button>
                 <button
                   onClick={async () => {
@@ -472,7 +593,7 @@ export function GamingViewport() {
                     dndGaming ? 'bg-amber-500/20 border-amber-400 text-amber-200' : 'bg-white/5 border-white/10'
                   }`}
                 >
-                  DND الألعاب
+                  DND
                 </button>
               </div>
             </div>

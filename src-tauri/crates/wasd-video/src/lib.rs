@@ -401,8 +401,10 @@ impl NativeVideoSurface {
             let bridge = &mut *(self.bridge_ptr as *mut InputBridge);
             bridge.cursor_locked = locked;
             if locked {
+                let _ = SetFocus(self.hwnd);
                 let mut rc = RECT::default();
                 if GetWindowRect(self.hwnd, &mut rc).is_ok() {
+                    let _ = SetCursorPos((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
                     let _ = ClipCursor(Some(&rc));
                 }
                 while ShowCursor(false) >= 0 {}
@@ -1258,6 +1260,21 @@ pub fn vk_to_dom_code(vk: u32, lparam: isize) -> Option<&'static str> {
         0x7A => Some("F11"),
         0x7B => Some("F12"),
         0xC0 => Some("Backquote"),
+        0x14 => Some("CapsLock"),
+        0xDB => Some("BracketLeft"),
+        0xDD => Some("BracketRight"),
+        0xBD => Some("Minus"),
+        0xBB => Some("Equal"),
+        0x60 => Some("Numpad0"),
+        0x61 => Some("Numpad1"),
+        0x62 => Some("Numpad2"),
+        0x63 => Some("Numpad3"),
+        0x64 => Some("Numpad4"),
+        0x65 => Some("Numpad5"),
+        0x66 => Some("Numpad6"),
+        0x67 => Some("Numpad7"),
+        0x68 => Some("Numpad8"),
+        0x69 => Some("Numpad9"),
         0x25 => Some("ArrowLeft"),
         0x26 => Some("ArrowUp"),
         0x27 => Some("ArrowRight"),
@@ -1397,9 +1414,31 @@ unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
+        WM_XBUTTONDOWN => {
+            let xbtn = (wparam.0 >> 16) & 0xFFFF;
+            let key = if xbtn == 1 { "Mouse4" } else { "Mouse5" };
+            if let Some(km) = &bridge.keymap {
+                km.handle_mouse_button(key, true);
+            }
+            LRESULT(1)
+        }
+        WM_XBUTTONUP => {
+            let xbtn = (wparam.0 >> 16) & 0xFFFF;
+            let key = if xbtn == 1 { "Mouse4" } else { "Mouse5" };
+            if let Some(km) = &bridge.keymap {
+                km.handle_mouse_button(key, false);
+            }
+            LRESULT(1)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
-            if let Some(ctrl) = &bridge.control {
+            if bridge.cursor_locked {
+                if let Some(km) = &bridge.keymap {
+                    let key = if delta > 0.0 { "WheelUp" } else { "WheelDown" };
+                    km.handle_mouse_button(key, true);
+                    km.handle_mouse_button(key, false);
+                }
+            } else if let Some(ctrl) = &bridge.control {
                 let (hx, hy) = unpack_point(lparam);
                 let (pw, ph) = ctrl.dimensions();
                 let (px, py) = bridge.inner.lock().host_to_phone(hx, hy, pw, ph);

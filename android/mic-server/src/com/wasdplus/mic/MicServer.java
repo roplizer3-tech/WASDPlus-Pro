@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.Process;
 
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -25,11 +26,13 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class MicServer {
 
     private static final int DEFAULT_SAMPLE_RATE = 48000;
-    private static final int CHANNEL_OUT_MONO = AudioFormat.CHANNEL_OUT_MONO; // 4
+    private static final int CHANNEL_OUT_MONO = AudioFormat.CHANNEL_OUT_MONO;
+    private static final int CHANNEL_IN_STEREO = AudioFormat.CHANNEL_IN_STEREO;
     private static final int ENCODING_PCM_16BIT = AudioFormat.ENCODING_PCM_16BIT;
     private static final int ROUTE_FLAG_LOOP_BACK = 0x2;
 
@@ -63,16 +66,39 @@ public final class MicServer {
 
     public static void main(String[] args) {
         if (args.length < 1) {
-            System.err.println("Usage: MicServer <socket_name|--selftest> [sampleRate]");
+            System.err.println("Usage: MicServer <socket_name|--selftest|--duplex <mic_sock|none> <play_sock|none>|--duplex-selftest> [sampleRate]");
             System.exit(1);
         }
 
-        boolean selfTest = "--selftest".equals(args[0]);
-        String socketName = args[0];
+        boolean selfTest = false;
+        boolean duplexSelfTest = false;
+        String micSocketName = null;
+        String playSocketName = null;
+        int rateArgIdx = 1;
+
+        if ("--selftest".equals(args[0])) {
+            selfTest = true;
+            rateArgIdx = 1;
+        } else if ("--duplex-selftest".equals(args[0])) {
+            duplexSelfTest = true;
+            rateArgIdx = 1;
+        } else if ("--duplex".equals(args[0])) {
+            if (args.length < 3) {
+                System.err.println("Usage: MicServer --duplex <mic_sock|none> <play_sock|none> [sampleRate]");
+                System.exit(1);
+            }
+            micSocketName = "none".equalsIgnoreCase(args[1]) ? null : args[1];
+            playSocketName = "none".equalsIgnoreCase(args[2]) ? null : args[2];
+            rateArgIdx = 3;
+        } else {
+            micSocketName = args[0];
+            rateArgIdx = 1;
+        }
+
         int sampleRate = DEFAULT_SAMPLE_RATE;
-        if (args.length >= 2) {
+        if (args.length > rateArgIdx) {
             try {
-                int parsed = Integer.parseInt(args[1]);
+                int parsed = Integer.parseInt(args[rateArgIdx]);
                 if (parsed == 16000 || parsed == 48000 || parsed == 44100) {
                     sampleRate = parsed;
                 }
@@ -98,152 +124,262 @@ public final class MicServer {
             System.exit(3);
         }
 
-        Object audioPolicy = null;
+        Object micPolicy = null;
+        Object playPolicy = null;
         AudioTrack injectTrack = null;
+        AudioRecord playRecord = null;
+        boolean wantMic = selfTest || duplexSelfTest || (micSocketName != null);
+        boolean wantPlay = duplexSelfTest || (playSocketName != null);
 
         try {
-            Class<?> mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
-            Class<?> mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
-            Class<?> audioMixClass = Class.forName("android.media.audiopolicy.AudioMix");
-            Class<?> audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
             Class<?> audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
-            Class<?> audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+            Class<?> audioMixClass = Class.forName("android.media.audiopolicy.AudioMix");
 
-            int matchCapturePreset = getStaticInt(mixingRuleClass, "RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET", 2);
-            int mixRoleInjector = getStaticInt(mixingRuleClass, "MIX_ROLE_INJECTOR", 2);
-            Object ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance();
-
-            if (Build.VERSION.SDK_INT >= 33) {
+            Object micMix = wantMic ? buildMicInjectorMix(sampleRate) : null;
+            Object playMix = null;
+            if (wantPlay) {
                 try {
-                    mixingRuleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, mixRoleInjector);
+                    playMix = buildPlaybackCaptureMix(sampleRate, !duplexSelfTest);
                 } catch (Throwable t) {
-                    System.err.println("WASD_MIC_WARN setTargetMixRole: " + t.getMessage());
+                    Throwable cause = (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+                    System.err.println("WASD_PLAY_WARN buildPlaybackCaptureMix: " + cause);
+                    cause.printStackTrace(System.err);
+                    playMix = null;
                 }
             }
 
-            Method addMixRuleMethod = null;
-            try {
-                addMixRuleMethod = mixingRuleBuilderClass.getMethod("addMixRule", int.class, Object.class);
-            } catch (NoSuchMethodException ignored) {
-            }
-            Method addRuleMethod = mixingRuleBuilderClass.getMethod("addRule", AudioAttributes.class, int.class);
-            Method setCapturePresetMethod = findCapturePresetMethod();
-
-            int[] presets = new int[]{
-                MediaRecorder.AudioSource.DEFAULT,
-                MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.CAMCORDER,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                9, // MediaRecorder.AudioSource.UNPROCESSED
-                10 // MediaRecorder.AudioSource.VOICE_PERFORMANCE
-            };
-
-            for (int preset : presets) {
-                AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder();
-                setCapturePresetMethod.invoke(attrBuilder, preset);
-                AudioAttributes attrs = attrBuilder.build();
-                if (addMixRuleMethod != null) {
-                    addMixRuleMethod.invoke(ruleBuilder, matchCapturePreset, attrs);
+            if (micMix != null && playMix != null) {
+                // Register combined policy first; if OEM rejects dual mix in one policy, try separate policies.
+                Object combined = buildPolicy(context, new Object[]{micMix, playMix});
+                int st = registerPolicy(audioManager, audioPolicyClass, combined);
+                if (st == 0) {
+                    micPolicy = combined;
+                    injectTrack = (AudioTrack) audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass).invoke(micPolicy, micMix);
+                    playRecord = createPlaybackRecord(context, audioPolicyClass, audioMixClass, micPolicy, playMix, 16000);
                 } else {
-                    addRuleMethod.invoke(ruleBuilder, attrs, matchCapturePreset);
+                    System.err.println("WASD_DUPLEX_WARN combined registerAudioPolicy=" + st + ", falling back to split policies");
+                    micPolicy = buildPolicy(context, new Object[]{micMix});
+                    int stMic = registerPolicy(audioManager, audioPolicyClass, micPolicy);
+                    if (stMic != 0) {
+                        System.err.println("WASD_MIC_ERROR: registerAudioPolicy returned " + stMic);
+                        System.exit(4);
+                    }
+                    injectTrack = (AudioTrack) audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass).invoke(micPolicy, micMix);
+
+                    Object sepPlayPolicy = buildPolicy(context, new Object[]{playMix});
+                    int stPlay = registerPolicy(audioManager, audioPolicyClass, sepPlayPolicy);
+                    if (stPlay == 0) {
+                        playPolicy = sepPlayPolicy;
+                        playRecord = createPlaybackRecord(context, audioPolicyClass, audioMixClass, playPolicy, playMix, 16000);
+                    } else {
+                        System.err.println("WASD_PLAY_WARN split registerAudioPolicy=" + stPlay);
+                    }
+                }
+            } else if (micMix != null) {
+                micPolicy = buildPolicy(context, new Object[]{micMix});
+                int stMic = registerPolicy(audioManager, audioPolicyClass, micPolicy);
+                if (stMic != 0) {
+                    System.err.println("WASD_MIC_ERROR: registerAudioPolicy returned " + stMic);
+                    System.exit(4);
+                }
+                injectTrack = (AudioTrack) audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass).invoke(micPolicy, micMix);
+            } else if (playMix != null) {
+                playPolicy = buildPolicy(context, new Object[]{playMix});
+                int stPlay = registerPolicy(audioManager, audioPolicyClass, playPolicy);
+                if (stPlay == 0) {
+                    playRecord = createPlaybackRecord(context, audioPolicyClass, audioMixClass, playPolicy, playMix, 16000);
+                } else {
+                    System.err.println("WASD_PLAY_WARN solo registerAudioPolicy=" + stPlay);
                 }
             }
 
-            Object mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder);
-
-            AudioFormat format = new AudioFormat.Builder()
-                .setEncoding(ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(CHANNEL_OUT_MONO)
-                .build();
-
-            Constructor<?> mixCtor = audioMixBuilderClass.getConstructor(mixingRuleClass);
-            Object mixBuilder = mixCtor.newInstance(mixingRule);
-            audioMixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
-            audioMixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, ROUTE_FLAG_LOOP_BACK);
-            Object audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder);
-
-            Constructor<?> policyCtor = audioPolicyBuilderClass.getConstructor(Context.class);
-            Object policyBuilder = policyCtor.newInstance(context);
-            try {
-                audioPolicyBuilderClass.getMethod("setLooper", Looper.class).invoke(policyBuilder, Looper.getMainLooper());
-            } catch (Throwable ignored) {
-            }
-            audioPolicyBuilderClass.getMethod("addMix", audioMixClass).invoke(policyBuilder, audioMix);
-            audioPolicy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder);
-
-            int status;
-            try {
-                Method regStatic = AudioManager.class.getDeclaredMethod("registerAudioPolicyStatic", audioPolicyClass);
-                regStatic.setAccessible(true);
-                status = (Integer) regStatic.invoke(null, audioPolicy);
-            } catch (NoSuchMethodException e) {
-                Method reg = AudioManager.class.getMethod("registerAudioPolicy", audioPolicyClass);
-                status = (Integer) reg.invoke(audioManager, audioPolicy);
-            }
-            if (status != 0) {
-                System.err.println("WASD_MIC_ERROR: registerAudioPolicy returned " + status);
-                System.exit(4);
-            }
-
-            Method createSourceMethod = audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass);
-            injectTrack = (AudioTrack) createSourceMethod.invoke(audioPolicy, audioMix);
-            if (injectTrack == null) {
+            if (wantMic && injectTrack == null) {
                 System.err.println("WASD_MIC_ERROR: createAudioTrackSource returned null");
                 System.exit(5);
             }
 
-            injectTrack.play();
+            if (injectTrack != null) {
+                injectTrack.play();
+            }
+
+            boolean duplexPlaybackReady = false;
+            if (wantPlay && playRecord == null) {
+                System.err.println("WASD_PLAY_WARN: playRecord is null after createAudioRecordSink");
+            } else if (playRecord != null) {
+                System.err.println("WASD_PLAY_INFO: playRecord.getState()=" + playRecord.getState());
+                if (playRecord.getState() == AudioRecord.STATE_INITIALIZED) {
+                    try {
+                        playRecord.startRecording();
+                        duplexPlaybackReady = (playRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING);
+                        if (!duplexPlaybackReady) {
+                            System.err.println("WASD_PLAY_WARN: recState after startRecording=" + playRecord.getRecordingState());
+                        }
+                    } catch (Throwable t) {
+                        System.err.println("WASD_PLAY_WARN startRecording: " + t.getMessage());
+                    }
+                }
+                if (!duplexPlaybackReady) {
+                    try {
+                        playRecord.release();
+                    } catch (Throwable ignored) {
+                    }
+                    playRecord = null;
+                }
+            }
 
             if (selfTest) {
                 runSelfTest(context, injectTrack, sampleRate);
-                cleanup(audioManager, audioPolicy, injectTrack);
+                cleanup(audioManager, micPolicy, playPolicy, injectTrack, playRecord);
                 System.exit(0);
                 return;
             }
 
-            final Object policyRef = audioPolicy;
-            final AudioTrack trackRef = injectTrack;
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanup(audioManager, policyRef, trackRef)));
+            if (duplexSelfTest) {
+                runDuplexSelfTest(context, audioManager, injectTrack, playRecord, sampleRate);
+                cleanup(audioManager, micPolicy, playPolicy, injectTrack, playRecord);
+                System.exit(0);
+                return;
+            }
 
-            final int frameBytes = (sampleRate / 50) * 2; // 20ms mono 16-bit PCM
+            final Object micPolicyRef = micPolicy;
+            final Object playPolicyRef = playPolicy;
+            final AudioTrack trackRef = injectTrack;
+            final AudioRecord playRecRef = playRecord;
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanup(audioManager, micPolicyRef, playPolicyRef, trackRef, playRecRef)));
+
+            final int micFrameBytes = (sampleRate / 50) * 2; // 20ms mono 16-bit PCM
+            final int playRate = 16000;
+            final int playFrameBytes = (playRate / 50) * 2; // 20ms mono 16-bit PCM @ playRate
             final AtomicLong lastWriteMs = new AtomicLong(System.currentTimeMillis());
-            final AtomicBoolean clientConnected = new AtomicBoolean(false);
+            final AtomicBoolean micConnected = new AtomicBoolean(false);
+            final AtomicBoolean playConnected = new AtomicBoolean(false);
             final AtomicLong totalRxBytes = new AtomicLong(0);
             final AtomicInteger latestRxRms = new AtomicInteger(0);
             final AtomicInteger latestRxPeak = new AtomicInteger(0);
+            final AtomicInteger latestPlayRms = new AtomicInteger(0);
             final Object writeLock = new Object();
 
-            Thread keepAlive = new Thread(() -> {
-                byte[] silence = new byte[frameBytes];
-                while (!Thread.currentThread().isInterrupted()) {
-                    try {
-                        Thread.sleep(20);
-                        long idleMs = System.currentTimeMillis() - lastWriteMs.get();
-                        if (!clientConnected.get() && idleMs > 250 || idleMs > 600) {
-                            synchronized (writeLock) {
-                                trackRef.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
+            if (trackRef != null) {
+                Thread keepAlive = new Thread(() -> {
+                    byte[] silence = new byte[micFrameBytes];
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try {
+                            Thread.sleep(15);
+                            long idleMs = System.currentTimeMillis() - lastWriteMs.get();
+                            // Feed silence within 40ms of any gap so Android 15 AudioIn never hits clock drift/starvation
+                            if ((!micConnected.get() && idleMs >= 20) || idleMs >= 45) {
+                                synchronized (writeLock) {
+                                    trackRef.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
+                                }
+                                lastWriteMs.set(System.currentTimeMillis());
+                                if (!micConnected.get() || idleMs >= 120) {
+                                    latestRxRms.set(0);
+                                    latestRxPeak.set(0);
+                                }
                             }
-                            lastWriteMs.set(System.currentTimeMillis());
-                            latestRxRms.set(0);
-                            latestRxPeak.set(0);
+                        } catch (InterruptedException e) {
+                            break;
+                        } catch (Throwable ignored) {
                         }
-                    } catch (InterruptedException e) {
-                        break;
-                    } catch (Throwable ignored) {
                     }
-                }
-            }, "wasd-mic-keepalive");
-            keepAlive.setDaemon(true);
-            keepAlive.start();
+                }, "wasd-mic-keepalive");
+                keepAlive.setDaemon(true);
+                keepAlive.start();
+            }
 
+            final boolean hasDuplexPlay = duplexPlaybackReady && (playSocketName != null);
+            final AtomicReference<OutputStream> playClientOut = new AtomicReference<>(null);
+            final AtomicReference<LocalSocket> playClientSock = new AtomicReference<>(null);
+            final Object playSockLock = new Object();
+
+            if (hasDuplexPlay) {
+                final String pSockName = playSocketName;
+                Thread playAcceptThread = new Thread(() -> {
+                    try (LocalServerSocket pServer = new LocalServerSocket(pSockName)) {
+                        while (!Thread.currentThread().isInterrupted()) {
+                            LocalSocket client = pServer.accept();
+                            synchronized (playSockLock) {
+                                LocalSocket old = playClientSock.getAndSet(client);
+                                if (old != null) {
+                                    try {
+                                        old.close();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                try {
+                                    playClientOut.set(client.getOutputStream());
+                                    playConnected.set(true);
+                                } catch (Throwable err) {
+                                    playClientOut.set(null);
+                                    playConnected.set(false);
+                                }
+                            }
+                        }
+                    } catch (Throwable err) {
+                        System.err.println("WASD_PLAY_SERVER_ERR: " + err.getMessage());
+                    }
+                }, "wasd-play-server");
+                playAcceptThread.setDaemon(true);
+                playAcceptThread.start();
+
+                Thread playReadThread = new Thread(() -> {
+                    byte[] pcm = new byte[playFrameBytes];
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try {
+                            int n = playRecRef.read(pcm, 0, pcm.length, AudioRecord.READ_BLOCKING);
+                            if (n <= 0) {
+                                Thread.sleep(5);
+                                continue;
+                            }
+                            updatePcmStats(pcm, n, latestPlayRms, null);
+                            OutputStream out = playClientOut.get();
+                            if (out != null) {
+                                try {
+                                    out.write(pcm, 0, n);
+                                } catch (Throwable writeErr) {
+                                    synchronized (playSockLock) {
+                                        if (playClientOut.get() == out) {
+                                            playClientOut.set(null);
+                                            playConnected.set(false);
+                                            LocalSocket s = playClientSock.getAndSet(null);
+                                            if (s != null) {
+                                                try {
+                                                    s.close();
+                                                } catch (Throwable ignored) {
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (InterruptedException e) {
+                            break;
+                        } catch (Throwable err) {
+                            System.err.println("WASD_PLAY_READ_WARN: " + err.getMessage());
+                            try {
+                                Thread.sleep(20);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
+                    }
+                }, "wasd-play-reader");
+                playReadThread.setDaemon(true);
+                playReadThread.start();
+            }
+
+            final boolean finalDuplexPlay = hasDuplexPlay;
             Thread telemetry = new Thread(() -> {
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
                         Thread.sleep(500);
                         int activeRec = 0;
                         int submixActive = 0;
+                        int audioMode = 0;
+                        try {
+                            audioMode = audioManager.getMode();
+                        } catch (Throwable ignored) {
+                        }
                         StringBuilder sources = new StringBuilder();
                         try {
                             List<AudioRecordingConfiguration> configs = audioManager.getActiveRecordingConfigurations();
@@ -269,12 +405,16 @@ public final class MicServer {
                         }
                         if (sources.length() == 0) sources.append("none");
                         System.out.println(
-                            "WASD_MIC_STATS connected=" + (clientConnected.get() ? 1 : 0)
+                            "WASD_MIC_STATS connected=" + (micConnected.get() ? 1 : 0)
                             + " rxBytes=" + totalRxBytes.get()
                             + " rxRms=" + latestRxRms.get()
                             + " rxPeak=" + latestRxPeak.get()
                             + " activeRec=" + activeRec
                             + " submixActive=" + submixActive
+                            + " audioMode=" + audioMode
+                            + " duplexPlay=" + (finalDuplexPlay ? 1 : 0)
+                            + " playConnected=" + (playConnected.get() ? 1 : 0)
+                            + " playRms=" + latestPlayRms.get()
                             + " sources=" + sources
                         );
                         System.out.flush();
@@ -287,39 +427,276 @@ public final class MicServer {
             telemetry.setDaemon(true);
             telemetry.start();
 
-            try (LocalServerSocket serverSocket = new LocalServerSocket(socketName)) {
-                System.out.println("WASD_MIC_READY sampleRate=" + sampleRate);
-                System.out.flush();
+            if (micSocketName != null && trackRef != null) {
+                try (LocalServerSocket serverSocket = new LocalServerSocket(micSocketName)) {
+                    System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
+                    System.out.flush();
 
-                while (true) {
-                    try (LocalSocket client = serverSocket.accept()) {
-                        clientConnected.set(true);
-                        InputStream in = client.getInputStream();
-                        byte[] pcm = new byte[frameBytes];
-                        while (true) {
-                            int read = readFullyOrEof(in, pcm);
-                            if (read <= 0) break;
-                            synchronized (writeLock) {
-                                injectTrack.write(pcm, 0, read, AudioTrack.WRITE_BLOCKING);
+                    while (true) {
+                        try (LocalSocket client = serverSocket.accept()) {
+                            micConnected.set(true);
+                            InputStream in = client.getInputStream();
+                            byte[] pcm = new byte[micFrameBytes];
+                            while (true) {
+                                int read = readFullyOrEof(in, pcm);
+                                if (read <= 0) break;
+                                synchronized (writeLock) {
+                                    trackRef.write(pcm, 0, read, AudioTrack.WRITE_BLOCKING);
+                                }
+                                lastWriteMs.set(System.currentTimeMillis());
+                                totalRxBytes.addAndGet(read);
+                                updatePcmStats(pcm, read, latestRxRms, latestRxPeak);
                             }
-                            lastWriteMs.set(System.currentTimeMillis());
-                            totalRxBytes.addAndGet(read);
-                            updatePcmStats(pcm, read, latestRxRms, latestRxPeak);
+                        } catch (Throwable clientErr) {
+                            System.err.println("WASD_MIC_CLIENT_WARN: " + clientErr.getMessage());
+                        } finally {
+                            micConnected.set(false);
+                            latestRxRms.set(0);
+                            latestRxPeak.set(0);
                         }
-                    } catch (Throwable clientErr) {
-                        System.err.println("WASD_MIC_CLIENT_WARN: " + clientErr.getMessage());
-                    } finally {
-                        clientConnected.set(false);
-                        latestRxRms.set(0);
-                        latestRxPeak.set(0);
                     }
+                }
+            } else {
+                System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
+                System.out.flush();
+                while (true) {
+                    Thread.sleep(1000);
                 }
             }
         } catch (Throwable t) {
             t.printStackTrace(System.err);
             System.exit(10);
         } finally {
-            cleanup(audioManager, audioPolicy, injectTrack);
+            cleanup(audioManager, micPolicy, playPolicy, injectTrack, playRecord);
+        }
+    }
+
+    private static Object buildMicInjectorMix(int sampleRate) throws Exception {
+        Class<?> mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+        Class<?> mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+        Class<?> audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+
+        int matchCapturePreset = getStaticInt(mixingRuleClass, "RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET", 2);
+        int mixRoleInjector = getStaticInt(mixingRuleClass, "MIX_ROLE_INJECTOR", 1);
+        Object ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance();
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                mixingRuleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, mixRoleInjector);
+            } catch (Throwable t) {
+                System.err.println("WASD_MIC_WARN setTargetMixRole: " + t.getMessage());
+            }
+        }
+        tryInvokeBool(mixingRuleBuilderClass, ruleBuilder, "voiceCommunicationCaptureAllowed", true);
+
+        Method addMixRuleMethod = null;
+        try {
+            addMixRuleMethod = mixingRuleBuilderClass.getMethod("addMixRule", int.class, Object.class);
+        } catch (NoSuchMethodException ignored) {
+        }
+        Method addRuleMethod = mixingRuleBuilderClass.getMethod("addRule", AudioAttributes.class, int.class);
+        Method setCapturePresetMethod = findCapturePresetMethod();
+
+        int[] presets = new int[]{
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.CAMCORDER,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            9, // MediaRecorder.AudioSource.UNPROCESSED
+            10 // MediaRecorder.AudioSource.VOICE_PERFORMANCE
+        };
+
+        for (int preset : presets) {
+            AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder();
+            setCapturePresetMethod.invoke(attrBuilder, preset);
+            AudioAttributes attrs = attrBuilder.build();
+            if (addMixRuleMethod != null) {
+                addMixRuleMethod.invoke(ruleBuilder, matchCapturePreset, attrs);
+            } else {
+                addRuleMethod.invoke(ruleBuilder, attrs, matchCapturePreset);
+            }
+        }
+
+        Object mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder);
+        AudioFormat format = new AudioFormat.Builder()
+            .setEncoding(ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(CHANNEL_OUT_MONO)
+            .build();
+
+        Constructor<?> mixCtor = audioMixBuilderClass.getConstructor(mixingRuleClass);
+        Object mixBuilder = mixCtor.newInstance(mixingRule);
+        audioMixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
+        audioMixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, ROUTE_FLAG_LOOP_BACK);
+        return audioMixBuilderClass.getMethod("build").invoke(mixBuilder);
+    }
+
+    private static Object buildPlaybackCaptureMix(int sampleRate, boolean excludeShellUid) throws Exception {
+        Class<?> mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule");
+        Class<?> mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
+        Class<?> audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix$Builder");
+
+        int matchUsage = getStaticInt(mixingRuleClass, "RULE_MATCH_ATTRIBUTE_USAGE", 1);
+        int matchUid = getStaticInt(mixingRuleClass, "RULE_MATCH_UID", 4);
+        int excludeUid = getStaticInt(mixingRuleClass, "RULE_EXCLUDE_UID", 32772);
+        int mixRolePlayers = getStaticInt(mixingRuleClass, "MIX_ROLE_PLAYERS", 0);
+
+        Object ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance();
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                mixingRuleBuilderClass.getMethod("setTargetMixRole", int.class).invoke(ruleBuilder, mixRolePlayers);
+            } catch (Throwable t) {
+                System.err.println("WASD_PLAY_WARN setTargetMixRole: " + t.getMessage());
+            }
+        }
+        tryInvokeBool(mixingRuleBuilderClass, ruleBuilder, "allowPrivilegedMediaPlaybackCapture", true);
+        tryInvokeBool(mixingRuleBuilderClass, ruleBuilder, "allowPrivilegedPlaybackCapture", true);
+        tryInvokeBool(mixingRuleBuilderClass, ruleBuilder, "voiceCommunicationCaptureAllowed", true);
+
+        Method addMixRuleMethod = null;
+        try {
+            addMixRuleMethod = mixingRuleBuilderClass.getMethod("addMixRule", int.class, Object.class);
+        } catch (NoSuchMethodException ignored) {
+        }
+        Method addRuleMethod = mixingRuleBuilderClass.getMethod("addRule", AudioAttributes.class, int.class);
+
+        int[] usages = new int[]{
+            AudioAttributes.USAGE_UNKNOWN,
+            AudioAttributes.USAGE_MEDIA,
+            AudioAttributes.USAGE_VOICE_COMMUNICATION,
+            AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING,
+            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+            AudioAttributes.USAGE_GAME,
+            AudioAttributes.USAGE_ASSISTANT
+        };
+
+        for (int usage : usages) {
+            AudioAttributes attrs = new AudioAttributes.Builder().setUsage(usage).build();
+            if (addMixRuleMethod != null) {
+                addMixRuleMethod.invoke(ruleBuilder, matchUsage, attrs);
+            } else {
+                addRuleMethod.invoke(ruleBuilder, attrs, matchUsage);
+            }
+        }
+
+        if (excludeShellUid) {
+            boolean excluded = false;
+            if (addMixRuleMethod != null) {
+                try {
+                    addMixRuleMethod.invoke(ruleBuilder, excludeUid, Integer.valueOf(Process.SHELL_UID));
+                    excluded = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!excluded) {
+                try {
+                    mixingRuleBuilderClass.getMethod("excludeMixRule", int.class, Object.class)
+                        .invoke(ruleBuilder, matchUid, Integer.valueOf(Process.SHELL_UID));
+                    excluded = true;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!excluded) {
+                System.err.println("WASD_PLAY_WARN: Could not add RULE_EXCLUDE_UID for SHELL_UID");
+            }
+        }
+
+        Object mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder);
+        // Android 15 enforces max 16000Hz when voiceCommunicationCaptureAllowed(true) is active
+        int playRate = 16000;
+        AudioFormat format = new AudioFormat.Builder()
+            .setEncoding(ENCODING_PCM_16BIT)
+            .setSampleRate(playRate)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build();
+
+        Constructor<?> mixCtor = audioMixBuilderClass.getConstructor(mixingRuleClass);
+        Object mixBuilder = mixCtor.newInstance(mixingRule);
+        audioMixBuilderClass.getMethod("setFormat", AudioFormat.class).invoke(mixBuilder, format);
+        audioMixBuilderClass.getMethod("setRouteFlags", int.class).invoke(mixBuilder, ROUTE_FLAG_LOOP_BACK);
+        return audioMixBuilderClass.getMethod("build").invoke(mixBuilder);
+    }
+
+    private static AudioRecord createPlaybackRecord(
+        Context shellCtx,
+        Class<?> audioPolicyClass,
+        Class<?> audioMixClass,
+        Object policy,
+        Object playMix,
+        int playRate
+    ) {
+        try {
+            String reg = (String) audioMixClass.getMethod("getRegistration").invoke(playMix);
+            AudioFormat recFmt = new AudioFormat.Builder()
+                .setEncoding(ENCODING_PCM_16BIT)
+                .setSampleRate(playRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build();
+            AudioAttributes.Builder ab = new AudioAttributes.Builder();
+            try {
+                AudioAttributes.Builder.class.getMethod("setInternalCapturePreset", int.class)
+                    .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX);
+            } catch (NoSuchMethodException e) {
+                AudioAttributes.Builder.class.getMethod("setCapturePreset", int.class)
+                    .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX);
+            }
+            if (reg != null && !reg.isEmpty()) {
+                AudioAttributes.Builder.class.getMethod("addTag", String.class).invoke(ab, reg);
+            }
+            AudioAttributes attrs = ab.build();
+            int minBuf = AudioRecord.getMinBufferSize(playRate, AudioFormat.CHANNEL_IN_MONO, ENCODING_PCM_16BIT);
+            AudioRecord.Builder rb = new AudioRecord.Builder()
+                .setAudioFormat(recFmt)
+                .setBufferSizeInBytes(Math.max(minBuf * 4, 16384));
+            AudioRecord.Builder.class.getMethod("setAudioAttributes", AudioAttributes.class).invoke(rb, attrs);
+            if (Build.VERSION.SDK_INT >= 31) {
+                rb.setContext(shellCtx);
+            }
+            return rb.build();
+        } catch (Throwable t) {
+            Throwable c = (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) ? t.getCause() : t;
+            System.err.println("WASD_PLAY_WARN createPlaybackRecord: " + c);
+            try {
+                return (AudioRecord) audioPolicyClass.getMethod("createAudioRecordSink", audioMixClass).invoke(policy, playMix);
+            } catch (Throwable t2) {
+                return null;
+            }
+        }
+    }
+
+    private static Object buildPolicy(Context context, Object[] mixes) throws Exception {
+        Class<?> audioMixClass = Class.forName("android.media.audiopolicy.AudioMix");
+        Class<?> audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy$Builder");
+        Object policyBuilder = audioPolicyBuilderClass.getConstructor(Context.class).newInstance(context);
+        try {
+            audioPolicyBuilderClass.getMethod("setLooper", Looper.class).invoke(policyBuilder, Looper.getMainLooper());
+        } catch (Throwable ignored) {
+        }
+        Method addMix = audioPolicyBuilderClass.getMethod("addMix", audioMixClass);
+        for (Object m : mixes) {
+            if (m != null) {
+                addMix.invoke(policyBuilder, m);
+            }
+        }
+        return audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder);
+    }
+
+    private static int registerPolicy(AudioManager audioManager, Class<?> audioPolicyClass, Object policy) throws Exception {
+        try {
+            Method regStatic = AudioManager.class.getDeclaredMethod("registerAudioPolicyStatic", audioPolicyClass);
+            regStatic.setAccessible(true);
+            return (Integer) regStatic.invoke(null, policy);
+        } catch (NoSuchMethodException e) {
+            Method reg = AudioManager.class.getMethod("registerAudioPolicy", audioPolicyClass);
+            return (Integer) reg.invoke(audioManager, policy);
+        }
+    }
+
+    private static void tryInvokeBool(Class<?> cls, Object instance, String method, boolean arg) {
+        try {
+            cls.getMethod(method, boolean.class).invoke(instance, arg);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -335,7 +712,9 @@ public final class MicServer {
             sumSq += (double) s * s;
         }
         rmsOut.set((int) Math.round(Math.sqrt(sumSq / samples)));
-        peakOut.set(peak);
+        if (peakOut != null) {
+            peakOut.set(peak);
+        }
     }
 
     private static void runSelfTest(Context shellCtx, AudioTrack injectTrack, int sampleRate) throws Exception {
@@ -413,6 +792,153 @@ public final class MicServer {
         System.out.flush();
     }
 
+    private static void runDuplexSelfTest(Context shellCtx, AudioManager am, AudioTrack injectTrack, AudioRecord playRecord, int sampleRate) throws Exception {
+        int prevMode = am.getMode();
+        am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        try {
+            am.setSpeakerphoneOn(true);
+        } catch (Throwable ignored) {
+        }
+
+        AudioTrack commPlayer = null;
+        try {
+            // 1. Test Mic Injector while AudioMode == MODE_IN_COMMUNICATION + speakerphoneOn
+            int recRate = 16000;
+            int minBuf = AudioRecord.getMinBufferSize(recRate, AudioFormat.CHANNEL_IN_MONO, ENCODING_PCM_16BIT);
+            AudioRecord.Builder rb = new AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(new AudioFormat.Builder()
+                    .setEncoding(ENCODING_PCM_16BIT)
+                    .setSampleRate(recRate)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build())
+                .setBufferSizeInBytes(Math.max(minBuf * 4, 8192));
+            if (Build.VERSION.SDK_INT >= 31) {
+                rb.setContext(shellCtx);
+            }
+            AudioRecord micRec = rb.build();
+            micRec.startRecording();
+
+            final int micChunkBytes = (sampleRate / 50) * 2;
+            final int micChunkSamples = micChunkBytes / 2;
+            final boolean[] runningMic = new boolean[]{true};
+            Thread micWriter = new Thread(() -> {
+                byte[] buf = new byte[micChunkBytes];
+                int idx = 0;
+                while (runningMic[0]) {
+                    for (int i = 0; i < micChunkSamples; i++) {
+                        short val = (short) (Math.sin(2.0 * Math.PI * 440.0 * idx / sampleRate) * 18000);
+                        buf[i * 2] = (byte) (val & 0xff);
+                        buf[i * 2 + 1] = (byte) ((val >> 8) & 0xff);
+                        idx++;
+                    }
+                    injectTrack.write(buf, 0, buf.length, AudioTrack.WRITE_BLOCKING);
+                }
+            });
+            micWriter.start();
+
+            Thread.sleep(300);
+            short[] recBuf = new short[1600];
+            double micMaxRms = 0;
+            String micDevType = "null";
+            for (int k = 0; k < 6; k++) {
+                int n = micRec.read(recBuf, 0, recBuf.length);
+                if (n > 0) {
+                    if ("null".equals(micDevType) && micRec.getRoutedDevice() != null) {
+                        micDevType = String.valueOf(micRec.getRoutedDevice().getType());
+                    }
+                    double sumSq = 0;
+                    for (int i = 0; i < n; i++) sumSq += (double) recBuf[i] * recBuf[i];
+                    micMaxRms = Math.max(micMaxRms, Math.sqrt(sumSq / n));
+                }
+            }
+            runningMic[0] = false;
+            micWriter.join(1000);
+            micRec.stop();
+            micRec.release();
+
+            // 2. Test VOICE_COMMUNICATION playback capture under MODE_IN_COMMUNICATION + speakerphoneOn
+            double playMaxRms = 0;
+            int playState = (playRecord != null) ? playRecord.getRecordingState() : -1;
+            if (playRecord != null && playState == AudioRecord.RECORDSTATE_RECORDING) {
+                int outMin = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_STEREO, ENCODING_PCM_16BIT);
+                commPlayer = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build())
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setBufferSizeInBytes(Math.max(outMin * 2, 16384))
+                    .build();
+                commPlayer.play();
+
+                final AudioTrack cp = commPlayer;
+                final int playChunk = (sampleRate / 50) * 4;
+                final boolean[] runningPlay = new boolean[]{true};
+                Thread playWriter = new Thread(() -> {
+                    byte[] buf = new byte[playChunk];
+                    int idx = 0;
+                    while (runningPlay[0]) {
+                        for (int i = 0; i < playChunk / 4; i++) {
+                            short v = (short) (Math.sin(2.0 * Math.PI * 660.0 * idx / sampleRate) * 16000);
+                            buf[i * 4] = (byte) (v & 0xff);
+                            buf[i * 4 + 1] = (byte) ((v >> 8) & 0xff);
+                            buf[i * 4 + 2] = (byte) (v & 0xff);
+                            buf[i * 4 + 3] = (byte) ((v >> 8) & 0xff);
+                            idx++;
+                        }
+                        cp.write(buf, 0, buf.length, AudioTrack.WRITE_BLOCKING);
+                    }
+                });
+                playWriter.start();
+                Thread.sleep(250);
+                byte[] pCap = new byte[playChunk];
+                for (int k = 0; k < 8; k++) {
+                    int n = playRecord.read(pCap, 0, pCap.length, AudioRecord.READ_BLOCKING);
+                    if (n > 0) {
+                        int samples = n / 2;
+                        double sumSq = 0;
+                        for (int i = 0; i < samples; i++) {
+                            short s = (short) ((pCap[i * 2] & 0xff) | (pCap[i * 2 + 1] << 8));
+                            sumSq += (double) s * s;
+                        }
+                        playMaxRms = Math.max(playMaxRms, Math.sqrt(sumSq / samples));
+                    }
+                }
+                runningPlay[0] = false;
+                playWriter.join(1000);
+            }
+
+            System.out.println("DUPLEX_SELFTEST micRms=" + Math.round(micMaxRms)
+                + " micDevType=" + micDevType
+                + " playRms=" + Math.round(playMaxRms)
+                + " playState=" + playState
+                + " audioMode=" + am.getMode());
+            System.out.flush();
+        } finally {
+            if (commPlayer != null) {
+                try {
+                    commPlayer.stop();
+                    commPlayer.release();
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                am.setSpeakerphoneOn(false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                am.setMode(prevMode);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static int readFullyOrEof(InputStream in, byte[] buf) throws Exception {
         int off = 0;
         while (off < buf.length) {
@@ -453,7 +979,7 @@ public final class MicServer {
         }
     }
 
-    private static void cleanup(AudioManager am, Object policy, AudioTrack track) {
+    private static void cleanup(AudioManager am, Object micPolicy, Object playPolicy, AudioTrack track, AudioRecord playRecord) {
         try {
             if (track != null) {
                 track.stop();
@@ -462,13 +988,24 @@ public final class MicServer {
         } catch (Throwable ignored) {
         }
         try {
-            if (policy != null && am != null) {
-                Class<?> audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
-                try {
-                    AudioManager.class.getMethod("unregisterAudioPolicy", audioPolicyClass).invoke(am, policy);
-                } catch (NoSuchMethodException e) {
-                    AudioManager.class.getMethod("unregisterAudioPolicyAsync", audioPolicyClass).invoke(am, policy);
-                }
+            if (playRecord != null) {
+                playRecord.stop();
+                playRecord.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        unregisterPolicy(am, micPolicy);
+        unregisterPolicy(am, playPolicy);
+    }
+
+    private static void unregisterPolicy(AudioManager am, Object policy) {
+        if (policy == null || am == null) return;
+        try {
+            Class<?> audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy");
+            try {
+                AudioManager.class.getMethod("unregisterAudioPolicy", audioPolicyClass).invoke(am, policy);
+            } catch (NoSuchMethodException e) {
+                AudioManager.class.getMethod("unregisterAudioPolicyAsync", audioPolicyClass).invoke(am, policy);
             }
         } catch (Throwable ignored) {
         }

@@ -193,7 +193,19 @@ impl AppState {
             .unwrap_or_else(|| config_dir.join("recordings"));
         let _ = std::fs::create_dir_all(&recordings_dir);
 
-        let prefs = load_json::<AppPreferences>(&config_dir.join("preferences.json")).unwrap_or_default();
+        let mut prefs = load_json::<AppPreferences>(&config_dir.join("preferences.json")).unwrap_or_default();
+        let mut migrated = false;
+        if prefs.mic.sample_rate < 48000 {
+            prefs.mic.sample_rate = 48000;
+            migrated = true;
+        }
+        if prefs.mic.noise_gate_db > -55.0 {
+            prefs.mic.noise_gate_db = -60.0;
+            migrated = true;
+        }
+        if migrated {
+            let _ = save_json(&config_dir.join("preferences.json"), &prefs);
+        }
         let profiles = load_json::<Vec<KeymapProfile>>(&config_dir.join("profiles.json"))
             .filter(|v| !v.is_empty())
             .unwrap_or_else(default_profiles);
@@ -494,6 +506,48 @@ async fn start_session(
     };
     *state.audio_player.lock() = audio_player.clone();
 
+    // Start unified Full-Duplex USB AudioPolicy Bridge BEFORE scrcpy-server so scrcpy doesn't hijack REMOTE_SUBMIX.
+    if !matches!(launch_mode, ScrcpyLaunchMode::Camera { .. }) && (prefs.mic.enabled || prefs.audio.game_audio_enabled) {
+        let mic_jar = state.resource_path("wasd-mic-server.jar");
+        let app_mic = app.clone();
+        let play_arg = if prefs.audio.game_audio_enabled { audio_player.clone() } else { None };
+        match PcMicBridge::start_duplex(
+            state.adb.clone(),
+            mic_jar,
+            serial.clone(),
+            prefs.mic.clone(),
+            prefs.mic.enabled,
+            play_arg,
+            move |mt: MicTelemetry| {
+                let _ = app_mic.emit("mic-telemetry", mt);
+            },
+        )
+        .await
+        {
+            Ok(mb) => {
+                *state.mic_bridge.lock() = Some(Arc::new(mb));
+            }
+            Err(e) => {
+                let msg = format!("MicBridge error: {e}");
+                let _ = app.emit("session-log", &msg);
+                let _ = app.emit(
+                    "mic-telemetry",
+                    MicTelemetry {
+                        server_running: false,
+                        status_message: msg,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    let duplex_audio_ok = state
+        .mic_bridge
+        .lock()
+        .as_ref()
+        .is_some_and(|m| m.is_duplex_playback_active());
+
     let surf_cb = surface.clone();
     let surf_pkt = surface.clone();
     let rec_v = state.recorder.clone();
@@ -514,7 +568,7 @@ async fn start_session(
         max_fps: prefs.stream.max_fps,
         bit_rate_mbps: prefs.stream.bit_rate_mbps,
         video_codec: prefs.stream.video_codec.clone(),
-        audio_enabled: prefs.audio.game_audio_enabled,
+        audio_enabled: prefs.audio.game_audio_enabled && !duplex_audio_ok,
         audio_source: prefs.audio.audio_source.clone(),
         stay_awake: prefs.stream.stay_awake,
         show_touches: prefs.stream.show_touches,
@@ -578,6 +632,8 @@ async fn start_session(
     let app_aim = app.clone();
     let st_sc = state.inner().clone();
     let app_sc = app.clone();
+    let st_ms = state.inner().clone();
+    let app_ms = app.clone();
     km.set_callbacks(
         Arc::new(move |locked| {
             let surf_lock = surf_aim.clone();
@@ -590,6 +646,15 @@ async fn start_session(
             st_sc.emit_overlay_state(&app_sc);
         }),
     );
+    km.set_mouse_callback(Arc::new(move |ms| {
+        {
+            let mut p = st_ms.prefs.lock();
+            p.mouse = ms.clone();
+            let _ = save_json(&st_ms.config_dir.join("preferences.json"), &*p);
+        }
+        let _ = app_ms.emit("mouse-settings-updated", ms);
+        st_ms.emit_overlay_state(&app_ms);
+    }));
 
     let enable_keymap = mode == "gaming";
     let st_key = state.inner().clone();
@@ -644,32 +709,6 @@ async fn start_session(
     );
     *state.keymap.lock() = Some(km);
 
-    if prefs.mic.enabled && mode != "camera_back" && mode != "camera_front" {
-        let mic_jar = state.resource_path("wasd-mic-server.jar");
-        let app_mic = app.clone();
-        match PcMicBridge::start(state.adb.clone(), mic_jar, serial.clone(), prefs.mic.clone(), move |mt: MicTelemetry| {
-            let _ = app_mic.emit("mic-telemetry", mt);
-        })
-        .await
-        {
-            Ok(mb) => {
-                *state.mic_bridge.lock() = Some(Arc::new(mb));
-            }
-            Err(e) => {
-                let msg = format!("MicBridge error: {e}");
-                let _ = app.emit("session-log", &msg);
-                let _ = app.emit(
-                    "mic-telemetry",
-                    MicTelemetry {
-                        server_running: false,
-                        status_message: msg,
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-    }
-
     state.session_running.store(true, Ordering::SeqCst);
 
     if let Some(hud) = app.get_webview_window("hud-overlay") {
@@ -692,6 +731,7 @@ async fn start_session(
 async fn stop_session_internal(app: &AppHandle, state: &Arc<AppState>) {
     state.session_running.store(false, Ordering::SeqCst);
     if let Some(km) = state.keymap.lock().take() {
+        km.stop();
         km.set_aim_locked(false);
         km.release_all();
     }
@@ -1034,6 +1074,40 @@ async fn test_pc_mic(input_device_index: i32) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn relock_game_audio(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<bool, String> {
+    let serial = state
+        .active_serial
+        .lock()
+        .clone()
+        .ok_or_else(|| "No active session".to_string())?;
+    let old_mb = state.mic_bridge.lock().take();
+    if let Some(mb) = old_mb {
+        mb.stop().await;
+    }
+    let prefs = state.prefs.lock().clone();
+    let audio_player = state.audio_player.lock().clone();
+    let mic_jar = state.resource_path("wasd-mic-server.jar");
+    let app_mic = app.clone();
+    let play_arg = if prefs.audio.game_audio_enabled { audio_player } else { None };
+    let mb = PcMicBridge::start_duplex(
+        state.adb.clone(),
+        mic_jar,
+        serial,
+        prefs.mic.clone(),
+        prefs.mic.enabled,
+        play_arg,
+        move |mt: MicTelemetry| {
+            let _ = app_mic.emit("mic-telemetry", mt);
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let duplex = mb.is_duplex_playback_active();
+    *state.mic_bridge.lock() = Some(Arc::new(mb));
+    Ok(duplex)
+}
+
+#[tauri::command]
 fn reset_profile_to_default(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1085,6 +1159,7 @@ pub fn run() {
                     let st = app.state::<Arc<AppState>>().inner().clone();
                     st.session_running.store(false, Ordering::SeqCst);
                     if let Some(km) = st.keymap.lock().take() {
+                        km.stop();
                         km.set_aim_locked(false);
                         km.release_all();
                     }
@@ -1151,6 +1226,7 @@ pub fn run() {
             set_phone_dim_mode,
             set_phone_dnd,
             test_pc_mic,
+            relock_game_audio,
             reset_profile_to_default,
         ])
         .run(tauri::generate_context!())

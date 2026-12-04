@@ -92,7 +92,16 @@ export interface MouseSettings {
   sensitivityX: number;
   sensitivityY: number;
   adsMultiplier: number;
+  smoothing?: number;
   recoilAssist: number;
+  recoilEnabled?: boolean;
+  recoilPreset?: string;
+  recoilScopeY?: number;
+  recoilHipY?: number;
+  recoilX?: number;
+  recoilDelayMs?: number;
+  recoilOnlyInScope?: boolean;
+  scopeHoldMode?: boolean;
   aimToggleKey: string;
   freeLookKey: string;
   invertY: boolean;
@@ -152,6 +161,7 @@ export interface KeyNode {
   radius: number;
   scene: string;
   rapidFireHz: number;
+  unlockCursor?: boolean;
   macroSteps: MacroStep[];
 }
 
@@ -181,6 +191,9 @@ export interface MicTelemetry {
   androidRxPeak: number;
   activeAndroidRecordings: number;
   submixActiveOnAndroid: boolean;
+  audioMode?: number;
+  duplexPlaybackActive?: boolean;
+  playbackRxRms?: number;
   activeSourcesRaw: string;
   statusMessage: string;
 }

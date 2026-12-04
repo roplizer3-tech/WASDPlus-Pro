@@ -244,7 +244,7 @@ export function SettingsPage() {
 
           {tab === 'mouse' && (
             <div className="esports-card p-5 space-y-4 text-xs">
-              <h3 className="font-bold text-sm text-cyan-300">حساسية التصويب ومؤشر Crosshair</h3>
+              <h3 className="font-bold text-sm text-cyan-300">سلاسة الماوس (125Hz)، مانع الارتداد، والـ Crosshair</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label className="space-y-1">
                   <span>حساسية X: {draft.mouse.sensitivityX.toFixed(2)}</span>
@@ -271,6 +271,18 @@ export function SettingsPage() {
                   />
                 </label>
                 <label className="space-y-1">
+                  <span>سلاسة الماوس (Smoothing): {Math.round((draft.mouse.smoothing ?? 0.15) * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={0.65}
+                    step={0.05}
+                    value={draft.mouse.smoothing ?? 0.15}
+                    onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, smoothing: Number(e.target.value) } })}
+                    className="w-full"
+                  />
+                </label>
+                <label className="space-y-1">
                   <span>مضاعف السكوب (ADS): {draft.mouse.adsMultiplier.toFixed(2)}</span>
                   <input
                     type="range"
@@ -283,18 +295,6 @@ export function SettingsPage() {
                   />
                 </label>
                 <label className="space-y-1">
-                  <span>مساعد ثبات الارتداد (Recoil Assist): {draft.mouse.recoilAssist.toFixed(1)}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={8}
-                    step={0.2}
-                    value={draft.mouse.recoilAssist}
-                    onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilAssist: Number(e.target.value) } })}
-                    className="w-full"
-                  />
-                </label>
-                <label className="space-y-1">
                   <span>زر قفل الماوس (Aim Lock Key)</span>
                   <select
                     value={draft.mouse.aimToggleKey}
@@ -303,10 +303,136 @@ export function SettingsPage() {
                   >
                     <option value="ControlLeft">Left Ctrl (مع كليك يمين للسكوب)</option>
                     <option value="Backquote">~ / ذ</option>
-                    <option value="MouseMiddle">زر الماوس الأوسط</option>
+                    <option value="MouseMiddle">زر الماوس الأوسط (MMB)</option>
+                    <option value="Mouse4">زر الماوس الجانبي (Mouse4)</option>
+                    <option value="Mouse5">زر الماوس الجانبي (Mouse5)</option>
                     <option value="MouseRight">كليك يمين</option>
                   </select>
                 </label>
+                <label className="space-y-1">
+                  <span>نمط السكوب (Scope Mode)</span>
+                  <select
+                    value={draft.mouse.scopeHoldMode !== false ? 'hold' : 'toggle'}
+                    onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, scopeHoldMode: e.target.value === 'hold' } })}
+                    className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/15"
+                  >
+                    <option value="hold">استمرار الضغط (Hold)</option>
+                    <option value="toggle">ضغطة للفتح/الإغلاق (Toggle)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="border-t border-white/10 pt-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 font-bold text-amber-300">
+                    <input
+                      type="checkbox"
+                      checked={!!draft.mouse.recoilEnabled}
+                      onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilEnabled: e.target.checked } })}
+                    />
+                    تفعيل نظام مانع الارتداد الزمني (F6 للتشغيل/الإيقاف داخل اللعبة)
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={!!draft.mouse.recoilOnlyInScope}
+                      onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilOnlyInScope: e.target.checked } })}
+                    />
+                    مع فتح السكوب فقط
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {(
+                    [
+                      { id: 'smg', label: 'SMG (UMP/Vector)', scope: 2.0, hip: 1.0, delay: 30 },
+                      { id: 'm416', label: 'AR 5.56 (M416/SCAR)', scope: 3.5, hip: 1.5, delay: 40 },
+                      { id: 'ak762', label: 'AR 7.62 (AKM/Beryl)', scope: 5.5, hip: 2.5, delay: 45 },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          mouse: {
+                            ...draft.mouse,
+                            recoilEnabled: true,
+                            recoilPreset: p.id,
+                            recoilScopeY: p.scope,
+                            recoilHipY: p.hip,
+                            recoilDelayMs: p.delay,
+                            recoilAssist: p.scope,
+                          },
+                        })
+                      }
+                      className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
+                        draft.mouse.recoilPreset === p.id
+                          ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                          : 'bg-white/5 border-white/10'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <label className="space-y-1">
+                    <span>قوة سحب السكوب (Scope Y): {(draft.mouse.recoilScopeY ?? 3.5).toFixed(1)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={12}
+                      step={0.2}
+                      value={draft.mouse.recoilScopeY ?? 3.5}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setDraft({ ...draft, mouse: { ...draft.mouse, recoilPreset: 'custom', recoilScopeY: v, recoilAssist: v } });
+                      }}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span>قوة السحب بدون سكوب (Hip Y): {(draft.mouse.recoilHipY ?? 1.5).toFixed(1)}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={8}
+                      step={0.2}
+                      value={draft.mouse.recoilHipY ?? 1.5}
+                      onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilPreset: 'custom', recoilHipY: Number(e.target.value) } })}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span>تصحيح الميلان الأفقي (X): {(draft.mouse.recoilX ?? 0).toFixed(1)}</span>
+                    <input
+                      type="range"
+                      min={-3}
+                      max={3}
+                      step={0.2}
+                      value={draft.mouse.recoilX ?? 0}
+                      onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilX: Number(e.target.value) } })}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span>تأخير الطلقة الأولى (First-Shot Delay): {draft.mouse.recoilDelayMs ?? 40} ms</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={150}
+                      step={10}
+                      value={draft.mouse.recoilDelayMs ?? 40}
+                      onChange={(e) => setDraft({ ...draft, mouse: { ...draft.mouse, recoilDelayMs: Number(e.target.value) } })}
+                      className="w-full"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="border-t border-white/10 pt-3 grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label className="space-y-1">
                   <span>نمط الـ Crosshair</span>
                   <select
@@ -318,6 +444,18 @@ export function SettingsPage() {
                     <option value="dot">Dot (نقطة دقيقة)</option>
                     <option value="circle">Circle (دائرة)</option>
                   </select>
+                </label>
+                <label className="space-y-1">
+                  <span>شفافية أزرار HUD: {Math.round(draft.overlayOpacity * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={1}
+                    step={0.05}
+                    value={draft.overlayOpacity}
+                    onChange={(e) => setDraft({ ...draft, overlayOpacity: Number(e.target.value) })}
+                    className="w-full"
+                  />
                 </label>
               </div>
               <label className="flex items-center gap-2">

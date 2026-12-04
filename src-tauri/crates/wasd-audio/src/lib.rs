@@ -5,7 +5,7 @@ use nnnoiseless::DenoiseState;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::ptr;
@@ -101,6 +101,12 @@ pub struct MicTelemetry {
     pub android_rx_peak: i32,
     pub active_android_recordings: i32,
     pub submix_active_on_android: bool,
+    #[serde(default)]
+    pub audio_mode: i32,
+    #[serde(default)]
+    pub duplex_playback_active: bool,
+    #[serde(default)]
+    pub playback_rx_rms: i32,
     pub active_sources_raw: String,
     pub status_message: String,
 }
@@ -247,6 +253,7 @@ unsafe impl Send for OpusState {}
 
 pub struct GameAudioPlayer {
     ring: Arc<Mutex<VecDeque<f32>>>,
+    out_rate: u32,
     settings: Arc<Mutex<AudioSettings>>,
     eq: Arc<Mutex<EqBank>>,
     decoder: Mutex<Option<OpusState>>,
@@ -323,6 +330,7 @@ impl GameAudioPlayer {
         let dec = Self::init_opus(None, out_rate)?;
         Ok(Self {
             ring,
+            out_rate,
             settings: settings_arc,
             eq,
             decoder: Mutex::new(Some(dec)),
@@ -333,6 +341,57 @@ impl GameAudioPlayer {
     pub fn update_settings(&self, new_settings: AudioSettings) {
         *self.eq.lock() = EqBank::new(48000.0, &new_settings.eq.bands_db);
         *self.settings.lock() = new_settings;
+    }
+
+    pub fn submit_pcm16(&self, bytes: &[u8], src_rate: u32, channels: u16) {
+        if !self.alive.load(Ordering::Relaxed) || bytes.len() < 2 {
+            return;
+        }
+        let mut stereo: Vec<f32> = if channels == 1 {
+            let mono: Vec<f32> = bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect();
+            let res = resample_linear(&mono, src_rate.max(8000), self.out_rate);
+            let mut st = Vec::with_capacity(res.len() * 2);
+            for s in res {
+                st.push(s);
+                st.push(s);
+            }
+            st
+        } else {
+            let mut left = Vec::with_capacity(bytes.len() / 4);
+            let mut right = Vec::with_capacity(bytes.len() / 4);
+            for c in bytes.chunks_exact(4) {
+                left.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+                right.push(i16::from_le_bytes([c[2], c[3]]) as f32 / 32768.0);
+            }
+            let rl = resample_linear(&left, src_rate.max(8000), self.out_rate);
+            let rr = resample_linear(&right, src_rate.max(8000), self.out_rate);
+            let n = rl.len().min(rr.len());
+            let mut st = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                st.push(rl[i]);
+                st.push(rr[i]);
+            }
+            st
+        };
+
+        if stereo.is_empty() {
+            return;
+        }
+        let s = self.settings.lock().clone();
+        if !s.game_audio_enabled {
+            stereo.fill(0.0);
+        } else {
+            self.eq.lock().process_stereo_interleaved(&mut stereo, s.game_volume);
+        }
+        let mut q = self.ring.lock();
+        let max_q = (self.out_rate as usize * 2) / 10;
+        while q.len() + stereo.len() > max_q {
+            q.pop_front();
+        }
+        q.extend(stereo);
     }
 
     fn init_opus(extradata: Option<&[u8]>, out_rate: u32) -> Result<OpusState> {
@@ -499,6 +558,8 @@ pub struct PcMicBridge {
     adb: AdbClient,
     serial: String,
     port: u16,
+    play_port: Option<u16>,
+    duplex_playback: bool,
     alive: Arc<AtomicBool>,
     ptt_held: Arc<AtomicBool>,
     settings: Arc<Mutex<MicSettings>>,
@@ -506,6 +567,10 @@ pub struct PcMicBridge {
 }
 
 impl PcMicBridge {
+    pub fn is_duplex_playback_active(&self) -> bool {
+        self.duplex_playback
+    }
+
     pub async fn start<F>(
         adb: AdbClient,
         mic_jar_path: PathBuf,
@@ -516,28 +581,64 @@ impl PcMicBridge {
     where
         F: Fn(MicTelemetry) + Send + Sync + 'static,
     {
+        Self::start_duplex(adb, mic_jar_path, serial, settings, true, None, on_telemetry).await
+    }
+
+    pub async fn start_duplex<F>(
+        adb: AdbClient,
+        mic_jar_path: PathBuf,
+        serial: String,
+        settings: MicSettings,
+        enable_mic: bool,
+        playback_player: Option<Arc<GameAudioPlayer>>,
+        on_telemetry: F,
+    ) -> Result<Self>
+    where
+        F: Fn(MicTelemetry) + Send + Sync + 'static,
+    {
         let rate = if settings.sample_rate == 48000 { 48000 } else { 16000 };
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos();
-        let sock_name = format!("wasd_mic_{id:08x}");
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let local_port = listener.local_addr()?.port();
-        drop(listener);
+
+        let (sock_name, local_port) = if enable_mic {
+            let sname = format!("wasd_mic_{id:08x}");
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let lport = listener.local_addr()?.port();
+            drop(listener);
+            (sname, lport)
+        } else {
+            ("none".into(), 0)
+        };
+
+        let (play_sock_name, play_port) = if playback_player.is_some() {
+            let psname = format!("wasd_play_{id:08x}");
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let pport = listener.local_addr()?.port();
+            drop(listener);
+            (psname, Some(pport))
+        } else {
+            ("none".into(), None)
+        };
 
         adb.push(&serial, &mic_jar_path, "/data/local/tmp/wasd-mic-server.jar").await?;
         let _ = adb.run(&["-s", &serial, "shell", "pkill -f com.wasdplus.mic.MicServer || true"]).await;
-        adb.forward(&serial, local_port, &sock_name).await?;
+        if enable_mic {
+            adb.forward(&serial, local_port, &sock_name).await?;
+        }
+        if let Some(pport) = play_port {
+            adb.forward(&serial, pport, &play_sock_name).await?;
+        }
 
         let cmd = format!(
-            "CLASSPATH=/data/local/tmp/wasd-mic-server.jar app_process / com.wasdplus.mic.MicServer {sock_name} {rate}"
+            "CLASSPATH=/data/local/tmp/wasd-mic-server.jar app_process / com.wasdplus.mic.MicServer --duplex {sock_name} {play_sock_name} {rate}"
         );
         let mut child = adb.spawn_shell(&serial, &cmd)?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Missing mic server stdout"))?;
         let stderr = child.stderr.take();
 
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<(bool, u32, u16)>();
         let mut ready_tx_opt = Some(ready_tx);
         let on_tel = Arc::new(on_telemetry);
         let pc_rms_shared = Arc::new(Mutex::new(0.0f64));
@@ -564,65 +665,123 @@ impl PcMicBridge {
                     break;
                 }
                 if line.starts_with("WASD_MIC_READY") {
+                    let mut dup_ok = false;
+                    let mut p_rate = 16000u32;
+                    let mut p_ch = 1u16;
+                    for tok in line.split_whitespace().skip(1) {
+                        if let Some((k, v)) = tok.split_once('=') {
+                            match k {
+                                "duplexPlayback" => dup_ok = v == "1",
+                                "playRate" => p_rate = v.parse().unwrap_or(16000),
+                                "playCh" => p_ch = v.parse().unwrap_or(1),
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Some(tx) = ready_tx_opt.take() {
-                        let _ = tx.send(());
+                        let _ = tx.send((dup_ok, p_rate, p_ch));
                     }
                     continue;
                 }
                 if let Some(mut tel) = parse_mic_stats_line(&line) {
                     tel.server_running = true;
                     tel.pc_input_rms_norm = *pc_rms_read.lock();
-                    tel.status_message = "Streaming PC Mic → Android".into();
+                    tel.status_message = if tel.duplex_playback_active {
+                        if tel.audio_mode == 3 {
+                            "Full-Duplex USB (PUBG Voice Locked)".into()
+                        } else {
+                            "Full-Duplex USB Audio + Mic".into()
+                        }
+                    } else {
+                        "Streaming PC Mic → Android".into()
+                    };
                     on_tel(tel);
                 }
             }
         });
 
-        tokio::time::timeout(std::time::Duration::from_secs(6), ready_rx)
+        let (duplex_ok, play_rate, play_ch) = tokio::time::timeout(std::time::Duration::from_secs(6), ready_rx)
             .await
             .map_err(|_| anyhow::anyhow!("Timed out waiting for WASD_MIC_READY"))??;
 
-        let mut tcp = TcpStream::connect(("127.0.0.1", local_port))?;
-        tcp.set_nodelay(true)?;
-        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let alive_tcp = alive.clone();
-        std::thread::Builder::new()
-            .name("wasd-mic-tcp-tx".into())
-            .spawn(move || {
-                while alive_tcp.load(Ordering::Relaxed) {
-                    match pcm_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(buf) => {
-                            if let Err(e) = tcp.write_all(&buf) {
-                                if e.kind() != std::io::ErrorKind::TimedOut
-                                    && e.kind() != std::io::ErrorKind::WouldBlock
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            })?;
-
         let settings_arc = Arc::new(Mutex::new(settings.clone()));
         let ptt_held = Arc::new(AtomicBool::new(false));
-        start_wasapi_mic_capture(
-            &settings,
-            rate,
-            pcm_tx,
-            pc_rms_shared,
-            settings_arc.clone(),
-            ptt_held.clone(),
-            alive.clone(),
-        )?;
+
+        if enable_mic {
+            let mut tcp = TcpStream::connect(("127.0.0.1", local_port))?;
+            tcp.set_nodelay(true)?;
+            let _ = tcp.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+            let alive_tcp = alive.clone();
+            std::thread::Builder::new()
+                .name("wasd-mic-tcp-tx".into())
+                .spawn(move || {
+                    while alive_tcp.load(Ordering::Relaxed) {
+                        match pcm_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                            Ok(buf) => {
+                                if let Err(e) = tcp.write_all(&buf) {
+                                    if e.kind() != std::io::ErrorKind::TimedOut
+                                        && e.kind() != std::io::ErrorKind::WouldBlock
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })?;
+
+            start_wasapi_mic_capture(
+                &settings,
+                rate,
+                pcm_tx,
+                pc_rms_shared,
+                settings_arc.clone(),
+                ptt_held.clone(),
+                alive.clone(),
+            )?;
+        }
+
+        let duplex_playback = duplex_ok && playback_player.is_some();
+        if duplex_playback {
+            if let (Some(pport), Some(player)) = (play_port, playback_player) {
+                if let Ok(mut ptcp) = TcpStream::connect(("127.0.0.1", pport)) {
+                    let _ = ptcp.set_nodelay(true);
+                    let _ = ptcp.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+                    let alive_rx = alive.clone();
+                    let chunk_bytes = ((play_rate as usize / 50) * (play_ch as usize) * 2).max(640);
+                    std::thread::Builder::new()
+                        .name("wasd-play-tcp-rx".into())
+                        .spawn(move || {
+                            let mut buf = vec![0u8; chunk_bytes];
+                            while alive_rx.load(Ordering::Relaxed) {
+                                match ptcp.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        let aligned = n - (n % ((play_ch as usize) * 2));
+                                        if aligned > 0 {
+                                            player.submit_pcm16(&buf[..aligned], play_rate, play_ch);
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::TimedOut
+                                            || e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        })?;
+                }
+            }
+        }
 
         Ok(Self {
             adb,
             serial,
             port: local_port,
+            play_port,
+            duplex_playback,
             alive,
             ptt_held,
             settings: settings_arc,
@@ -648,7 +807,12 @@ impl PcMicBridge {
             .adb
             .run(&["-s", &self.serial, "shell", "pkill -f com.wasdplus.mic.MicServer || true"])
             .await;
-        self.adb.remove_forward(&self.serial, self.port).await;
+        if self.port > 0 {
+            self.adb.remove_forward(&self.serial, self.port).await;
+        }
+        if let Some(pport) = self.play_port {
+            self.adb.remove_forward(&self.serial, pport).await;
+        }
     }
 }
 
@@ -900,6 +1064,9 @@ pub fn parse_mic_stats_line(line: &str) -> Option<MicTelemetry> {
                 "rxPeak" => t.android_rx_peak = v.parse().unwrap_or(0),
                 "activeRec" => t.active_android_recordings = v.parse().unwrap_or(0),
                 "submixActive" => t.submix_active_on_android = v == "1",
+                "audioMode" => t.audio_mode = v.parse().unwrap_or(0),
+                "duplexPlay" => t.duplex_playback_active = v == "1",
+                "playRms" => t.playback_rx_rms = v.parse().unwrap_or(0),
                 "sources" => t.active_sources_raw = v.to_string(),
                 _ => {}
             }
@@ -914,11 +1081,14 @@ mod tests {
 
     #[test]
     fn parses_mic_stats_line() {
-        let line = "WASD_MIC_STATS connected=1 rxBytes=32640 rxRms=11327 rxPeak=16000 activeRec=1 submixActive=1 sources=7@25";
+        let line = "WASD_MIC_STATS connected=1 rxBytes=32640 rxRms=11327 rxPeak=16000 activeRec=1 submixActive=1 audioMode=3 duplexPlay=1 playRms=4200 sources=7@25";
         let tel = parse_mic_stats_line(line).unwrap();
         assert!(tel.android_socket_connected);
         assert_eq!(tel.android_rx_bytes, 32640);
         assert_eq!(tel.android_rx_rms, 11327);
+        assert_eq!(tel.audio_mode, 3);
+        assert!(tel.duplex_playback_active);
+        assert_eq!(tel.playback_rx_rms, 4200);
         assert_eq!(tel.active_sources_raw, "7@25");
     }
 

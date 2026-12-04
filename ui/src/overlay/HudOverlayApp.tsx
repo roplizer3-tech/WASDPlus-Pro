@@ -22,17 +22,42 @@ export function HudOverlayApp() {
 
   useEffect(() => {
     if (!sync?.editMode || !awaitingKey || !selectedId || !sync.profile) return;
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault();
+    const applyBinding = (code: string) => {
       const updated = {
         ...sync.profile!,
-        nodes: sync.profile!.nodes.map((n) => (n.id === selectedId ? { ...n, triggerKey: e.code } : n)),
+        nodes: sync.profile!.nodes.map((n) => (n.id === selectedId ? { ...n, triggerKey: code } : n)),
       };
       setSync({ ...sync, profile: updated });
       setAwaitingKey(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      applyBinding(e.code);
+    };
+    const onMouse = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const map: Record<number, string> = {
+        0: 'MouseLeft',
+        1: 'MouseMiddle',
+        2: 'MouseRight',
+        3: 'Mouse4',
+        4: 'Mouse5',
+      };
+      if (map[e.button]) applyBinding(map[e.button]);
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      applyBinding(e.deltaY < 0 ? 'WheelUp' : 'WheelDown');
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onMouse, true);
+    window.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onMouse, true);
+      window.removeEventListener('wheel', onWheel);
+    };
   }, [sync, awaitingKey, selectedId]);
 
   if (!sync || !sync.visible) return null;
@@ -111,16 +136,27 @@ export function HudOverlayApp() {
       onMouseMove={onMouseMove}
       onMouseUp={() => setDraggingId(null)}
     >
-      {/* Aim Status Top Pill */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-full bg-slate-950/80 border border-cyan-400/40 backdrop-blur flex items-center gap-2 pointer-events-none">
+      {/* Aim + Recoil Status Top Pill */}
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3.5 py-1 rounded-full bg-slate-950/80 border border-cyan-400/40 backdrop-blur flex items-center gap-2.5 pointer-events-none">
         <span
           className={`w-2 h-2 rounded-full ${
             sync.aimLocked ? 'bg-emerald-400 shadow-[0_0_8px_#00e676]' : 'bg-slate-400'
           }`}
         />
         <span className="text-[11px] font-semibold text-slate-200">
-          {sync.aimLocked ? 'Aim Locked (Ctrl to unlock)' : 'Press Ctrl to lock FPS aim'}
+          {sync.aimLocked ? 'Aim Locked (Ctrl)' : 'Press Ctrl to lock aim'}
         </span>
+        <span className="h-3 w-px bg-white/20" />
+        <span
+          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded ${
+            sync.prefs.mouse.recoilEnabled
+              ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+              : 'text-slate-400'
+          }`}
+        >
+          Recoil: {sync.prefs.mouse.recoilEnabled ? `${(sync.prefs.mouse.recoilScopeY ?? sync.prefs.mouse.recoilAssist).toFixed(1)}` : 'OFF'} [F6]
+        </span>
+        <span className="text-[10px] font-mono text-cyan-300">{sync.activeScene}</span>
       </div>
 
       {/* Custom Crosshair */}
@@ -241,8 +277,14 @@ export function HudOverlayApp() {
           <button onClick={() => addNode('tap', 'Tap', 'KeyG')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
             + Tap
           </button>
+          <button onClick={() => addNode('freeLook', 'Eye', 'AltLeft')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + Eye
+          </button>
           <button onClick={() => addNode('rapidFire', 'Rapid', 'KeyH')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
             + RapidFire
+          </button>
+          <button onClick={() => addNode('swipe', 'Swipe', 'Mouse4')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + Swipe
           </button>
           <button onClick={() => addNode('mobaSkill', 'Skill', 'KeyT')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
             + MOBA
@@ -253,6 +295,31 @@ export function HudOverlayApp() {
           {selectedNode && (
             <>
               <div className="h-5 w-px bg-white/20 mx-1" />
+              <input
+                value={selectedNode.label}
+                onChange={(e) => updateNode(selectedNode.id, { label: e.target.value })}
+                className="w-20 px-2 py-1 rounded bg-white/10 text-[11px] text-white border border-white/15"
+                title="Button Label"
+              />
+              <select
+                value={selectedNode.scene}
+                onChange={(e) => updateNode(selectedNode.id, { scene: e.target.value })}
+                className="px-1.5 py-1 rounded bg-slate-900 text-[11px] text-slate-200 border border-white/15"
+                title="Scene"
+              >
+                <option value="Global">Global</option>
+                <option value="Combat">Combat</option>
+                <option value="Vehicle">Vehicle</option>
+                <option value="Loot">Loot</option>
+              </select>
+              <label className="text-[11px] text-cyan-200 flex items-center gap-1 cursor-pointer" title="Unlock cursor while open (Bag/Map)">
+                <input
+                  type="checkbox"
+                  checked={!!selectedNode.unlockCursor}
+                  onChange={(e) => updateNode(selectedNode.id, { unlockCursor: e.target.checked })}
+                />
+                Smart Unlock
+              </label>
               <label className="text-[11px] text-slate-300 flex items-center gap-1.5">
                 Size
                 <input
@@ -269,7 +336,7 @@ export function HudOverlayApp() {
                 onClick={() => setAwaitingKey(true)}
                 className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40 cursor-pointer"
               >
-                {awaitingKey ? 'Press Key Now...' : `Rebind [${shortKey(selectedNode.triggerKey)}]`}
+                {awaitingKey ? 'Press Key or Mouse...' : `Rebind [${shortKey(selectedNode.triggerKey)}]`}
               </button>
               <button
                 onClick={() => {
@@ -307,10 +374,18 @@ function shortKey(k: string): string {
     MouseLeft: 'LMB',
     MouseRight: 'RMB',
     MouseMiddle: 'MMB',
+    Mouse4: 'M4',
+    Mouse5: 'M5',
+    WheelUp: 'WH+',
+    WheelDown: 'WH-',
     ControlLeft: 'CTRL',
     AltLeft: 'ALT',
     ShiftLeft: 'SHIFT',
     Space: 'SPC',
+    Tab: 'TAB',
+    CapsLock: 'CAPS',
+    BracketLeft: '[',
+    BracketRight: ']',
   };
   if (map[k]) return map[k];
   return k.replace(/^Key/, '').replace(/^Digit/, '').toUpperCase().slice(0, 5);
