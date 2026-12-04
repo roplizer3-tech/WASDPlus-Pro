@@ -442,11 +442,13 @@ async fn start_session(
     *state.audio_player.lock() = audio_player.clone();
 
     let surf_cb = surface.clone();
+    let surf_pkt = surface.clone();
     let rec_v = state.recorder.clone();
     let rec_a = state.recorder.clone();
     let ap_cb = audio_player.clone();
     let hevc_flag = state.is_hevc.clone();
     let app_meta = app.clone();
+    let app_sess = app.clone();
     let app_clip = app.clone();
     let app_log = app.clone();
     let app_closed = app.clone();
@@ -480,10 +482,10 @@ async fn start_session(
                 if let Some(km) = state_for_dim.keymap.lock().as_ref() {
                     km.set_phone_dimensions(w as u16, h as u16);
                 }
-                state_for_dim.emit_overlay_state(&app_meta);
+                state_for_dim.emit_overlay_state(&app_sess);
             }),
             on_video_packet: Box::new(move |payload, is_cfg, is_key, pts| {
-                surf_cb.submit_packet(&payload, is_cfg, is_key);
+                surf_pkt.submit_packet(&payload, is_cfg, is_key);
                 rec_v.write_video(&payload, is_cfg, is_key, pts);
             }),
             on_audio_started: Box::new(|_| {}),
