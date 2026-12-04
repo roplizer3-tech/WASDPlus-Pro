@@ -79,13 +79,21 @@ jobs:
 
       - name: Build Tauri Release Binary
         shell: pwsh
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+        run: |
+          npx --yes @tauri-apps/cli@2 build --no-bundle --features custom-protocol
+          $exe = if (Test-Path 'src-tauri\target\release\wasdplus-pro.exe') { 'src-tauri\target\release\wasdplus-pro.exe' } else { 'src-tauri\target\release\WASDPlusPro.exe' }
+          if (-not (Test-Path $exe)) { throw "Built Tauri binary not found" }
+          $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          $hasTauriLocalhost = $raw.Contains('tauri.localhost')
+          Write-Output "Built binary: $exe ($((Get-Item $exe).Length) bytes) | Has tauri.localhost: $hasTauriLocalhost"
+          if (-not $hasTauriLocalhost) { throw "Release binary missing Tauri custom-protocol (tauri.localhost)!" }
 
       - name: Assemble Release Bundle & Package ZIP + Setup EXE
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path publish\resources, publish\ffmpeg, publish\tools, dist-release | Out-Null
-          Copy-Item src-tauri\target\release\wasdplus-pro.exe publish\WASDPlusPro.exe -Force
+          $exe = if (Test-Path 'src-tauri\target\release\wasdplus-pro.exe') { 'src-tauri\target\release\wasdplus-pro.exe' } else { 'src-tauri\target\release\WASDPlusPro.exe' }
+          Copy-Item $exe publish\WASDPlusPro.exe -Force
           Copy-Item resources\scrcpy-server publish\resources\scrcpy-server -Force
           Copy-Item resources\wasd-mic-server.jar publish\resources\wasd-mic-server.jar -Force
           Copy-Item resources\wasd-companion.apk publish\resources\wasd-companion.apk -Force

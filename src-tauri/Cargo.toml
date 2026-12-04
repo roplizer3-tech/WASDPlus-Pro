@@ -20,6 +20,10 @@ description = "WASD+ Pro 2026 - Flagship Android Gaming & Productivity Studio"
 name = "wasdplus_pro_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
