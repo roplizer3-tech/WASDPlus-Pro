@@ -380,7 +380,7 @@ async fn start_session(
     mode: String,
     profile_id: Option<String>,
 ) -> Result<(), String> {
-    stop_session_internal(&app, &state).await;
+    stop_session_internal(&app, state.inner()).await;
 
     {
         let mut prefs = state.prefs.lock();
@@ -576,7 +576,7 @@ async fn stop_session_internal(app: &AppHandle, state: &Arc<AppState>) {
 
 #[tauri::command]
 async fn stop_session(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    stop_session_internal(&app, &state).await;
+    stop_session_internal(&app, state.inner()).await;
     Ok(())
 }
 

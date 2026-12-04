@@ -898,7 +898,6 @@ fn find_active_by_trigger<'a>(profile: &'a KeymapProfile, key: &str) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byteorder::{BigEndian, ByteOrder};
 
     #[test]
     fn allocator_reuses_released_slots_without_collision() {
@@ -929,8 +928,16 @@ mod tests {
         for p in pkts.iter() {
             assert_eq!(p.len(), 32);
         }
-        let downs: HashSet<i64> = pkts.iter().filter(|p| p[1] == 0).map(|p| BigEndian::read_i64(&p[2..10])).collect();
-        let ups: HashSet<i64> = pkts.iter().filter(|p| p[1] == 1).map(|p| BigEndian::read_i64(&p[2..10])).collect();
+        let downs: HashSet<i64> = pkts
+            .iter()
+            .filter(|p| p[1] == 0)
+            .map(|p| i64::from_be_bytes(p[2..10].try_into().unwrap()))
+            .collect();
+        let ups: HashSet<i64> = pkts
+            .iter()
+            .filter(|p| p[1] == 1)
+            .map(|p| i64::from_be_bytes(p[2..10].try_into().unwrap()))
+            .collect();
         assert!(downs.is_subset(&ups));
     }
 }
