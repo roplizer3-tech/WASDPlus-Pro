@@ -81,6 +81,7 @@ jobs:
         shell: pwsh
         run: |
           npx --yes @tauri-apps/cli@2 build --no-bundle --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = if (Test-Path 'src-tauri\target\release\wasdplus-pro.exe') { 'src-tauri\target\release\wasdplus-pro.exe' } else { 'src-tauri\target\release\WASDPlusPro.exe' }
           if (-not (Test-Path $exe)) { throw "Built Tauri binary not found" }
           $raw = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
