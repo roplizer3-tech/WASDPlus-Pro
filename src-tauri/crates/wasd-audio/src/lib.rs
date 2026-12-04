@@ -660,7 +660,7 @@ struct MicPipeline {
     pc_rms_out: Arc<Mutex<f64>>,
     settings: Arc<Mutex<MicSettings>>,
     ptt_held: Arc<AtomicBool>,
-    denoise: Box<DenoiseState>,
+    denoise: Box<DenoiseState<'static>>,
     ring_48k: Vec<f32>,
     gate_hold_frames: u32,
 }
