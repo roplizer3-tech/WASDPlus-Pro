@@ -716,7 +716,8 @@ async fn sync_video_bounds(
     visible: bool,
 ) -> Result<(), String> {
     *state.last_video_bounds.lock() = (x, y, width, height, visible);
-    if let Some(vs) = state.video_surface.lock().as_ref().cloned() {
+    let vs = state.video_surface.lock().as_ref().cloned();
+    if let Some(vs) = vs {
         let vs_ui = vs.clone();
         let _ = app.run_on_main_thread(move || {
             vs_ui.set_window_rect_ui_thread(x, y, width, height, visible);
