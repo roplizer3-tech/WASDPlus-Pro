@@ -387,13 +387,13 @@ public partial class MainWindow : Window
     private void SyncOverlayBounds()
     {
         if (_hudOverlay is null || _videoHost is null || _renderer is null) return;
-        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        Dispatcher.InvokeAsync(() =>
         {
             if (_hudOverlay is null || _videoHost is null || _renderer is null) return;
             var rect = _videoHost.GetScreenBoundsDip();
             if (!rect.IsEmpty)
                 _hudOverlay.UpdateBounds(rect, _renderer.ComputeViewportRect());
-        });
+        }, DispatcherPriority.Render);
     }
 
     private void SyncOverlayState()
