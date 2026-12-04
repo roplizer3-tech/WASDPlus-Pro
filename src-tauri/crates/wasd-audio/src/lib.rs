@@ -600,7 +600,8 @@ impl PcMicBridge {
 
     pub async fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        if let Some(mut child) = self.server_child.lock().take() {
+        let child = self.server_child.lock().take();
+        if let Some(mut child) = child {
             let _ = child.kill().await;
         }
         self.adb.remove_forward(&self.serial, self.port).await;
