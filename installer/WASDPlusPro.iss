@@ -1,6 +1,6 @@
 [Setup]
 AppName=WASD+ Pro 2026
-AppVersion=4.0.0
+AppVersion=4.0.1
 AppPublisher=roplizer3-tech
 DefaultDirName={autopf}\WASDPlusPro
 DefaultGroupName=WASD+ Pro 2026
@@ -10,7 +10,7 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist-release
-OutputBaseFilename=WASDPlusPro-v4.0.0-Setup
+OutputBaseFilename=WASDPlusPro-v4.0.1-Setup
 WizardStyle=modern
 
 [Languages]

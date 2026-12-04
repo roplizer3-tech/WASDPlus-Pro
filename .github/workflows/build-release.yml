@@ -103,7 +103,7 @@ jobs:
           Copy-Item native-deps\ffmpeg\*.dll publish\ffmpeg\ -Force
           Copy-Item native-deps\adb\* publish\tools\ -Force
 
-          Compress-Archive -Path publish\* -DestinationPath dist-release\WASDPlusPro-v4.0.0-win-x64-portable.zip -Force
+          Compress-Archive -Path publish\* -DestinationPath dist-release\WASDPlusPro-v4.0.1-win-x64-portable.zip -Force
 
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { $iscc = "iscc" }

@@ -112,8 +112,8 @@ export function FileExplorerPage() {
                   onClick={async () => {
                     if (!serial) return;
                     const dest = `${item.name}`;
-                    await invoke('pull_file', { serial, remotePath: item.path, localPath: dest }).catch(() => {});
-                    showToast(`Pulled ${item.name}`);
+                    const savedPath = await invoke<string>('pull_file', { serial, remotePath: item.path, localPath: dest }).catch(() => '');
+                    if (savedPath) showToast(`Pulled → ${savedPath}`);
                   }}
                   className="p-1.5 rounded-lg hover:bg-cyan-500/20 text-cyan-300 cursor-pointer"
                   title="Download"

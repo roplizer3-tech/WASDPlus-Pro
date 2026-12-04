@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wasd_input::KeymapEngine;
 use wasd_scrcpy::{encode_inject_scroll_event, encode_inject_touch_event, ScrcpyControlHandle, TouchAction};
@@ -19,10 +19,13 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+static VIDEO_CLASS_INIT: OnceLock<()> = OnceLock::new();
 
 /// Exact FFmpeg 7.1 libavutil/hwcontext_d3d11va.h AVD3D11VADeviceContext layout
 #[repr(C)]
@@ -147,11 +150,11 @@ struct ShaderParams {
 
 struct InputBridge {
     inner: Arc<Mutex<D3D11EngineInner>>,
-    orig_wndproc: isize,
     cursor_locked: bool,
     pointer_touch_active: bool,
     keymap: Option<KeymapEngine>,
     control: Option<ScrcpyControlHandle>,
+    on_key: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
 }
 
 struct D3D11EngineInner {
@@ -159,6 +162,7 @@ struct D3D11EngineInner {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain1,
+    allow_tearing: bool,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps_nv12: ID3D11PixelShader,
@@ -190,6 +194,9 @@ struct D3D11EngineInner {
     frame: *mut ff::AVFrame,
     packet: *mut ff::AVPacket,
     pending_config: Option<Vec<u8>>,
+    last_config: Option<Vec<u8>>,
+    codec_id: u32,
+    hw_no_frame_packets: u32,
     using_hw: bool,
     decoder_ready: bool,
     decoder_mode: String,
@@ -225,22 +232,42 @@ impl NativeVideoSurface {
         let w = width.max(64) as u32;
         let h = height.max(64) as u32;
 
+        let parent = HWND(parent_hwnd as *mut c_void);
         let hwnd = unsafe {
             let hmod: HMODULE = GetModuleHandleW(None)?;
-            CreateWindowExW(
+            VIDEO_CLASS_INIT.get_or_init(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(video_wndproc),
+                    hInstance: HINSTANCE(hmod.0),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    hbrBackground: HBRUSH(ptr::null_mut()),
+                    lpszClassName: w!("WASDPlusVideoHostClass"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+            });
+
+            let pstyle = GetWindowLongPtrW(parent, GWL_STYLE);
+            SetWindowLongPtrW(parent, GWL_STYLE, pstyle | (WS_CLIPCHILDREN.0 as isize));
+
+            let h = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("STATIC"),
+                w!("WASDPlusVideoHostClass"),
                 w!("WASDPlusVideoSurface"),
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                 x,
                 y,
                 w as i32,
                 h as i32,
-                HWND(parent_hwnd as *mut c_void),
+                parent,
                 None,
                 HINSTANCE(hmod.0),
                 None,
-            )?
+            )?;
+            let _ = SetWindowPos(h, Some(HWND_TOP), x, y, w as i32, h as i32, SWP_NOACTIVATE);
+            h
         };
 
         let (device, context) = unsafe { create_d3d11_device()? };
@@ -250,7 +277,7 @@ impl NativeVideoSurface {
             }
         }
 
-        let swap_chain = unsafe { create_swap_chain(&device, hwnd, w, h)? };
+        let (swap_chain, allow_tearing) = unsafe { create_swap_chain(&device, hwnd, w, h)? };
         let rtv = unsafe { create_rtv(&device, &swap_chain)? };
         let (vs, ps_nv12, ps_yuv420, sampler, cbuffer) = unsafe { compile_pipeline(&device)? };
 
@@ -259,6 +286,7 @@ impl NativeVideoSurface {
             device,
             context,
             swap_chain,
+            allow_tearing,
             rtv: Some(rtv),
             vs,
             ps_nv12,
@@ -286,6 +314,9 @@ impl NativeVideoSurface {
             frame: ptr::null_mut(),
             packet: ptr::null_mut(),
             pending_config: None,
+            last_config: None,
+            codec_id: 0,
+            hw_no_frame_packets: 0,
             using_hw: false,
             decoder_ready: false,
             decoder_mode: "Ready".into(),
@@ -302,20 +333,18 @@ impl NativeVideoSurface {
             unsafe { clear_screen(&guard) };
         }
 
-        // Subclass child HWND for WM_INPUT Raw Mouse & pointer clicks
-        let orig_wndproc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        // Attach InputBridge userdata & register raw mouse input
         let bridge = Box::new(InputBridge {
             inner: inner.clone(),
-            orig_wndproc,
             cursor_locked: false,
             pointer_touch_active: false,
             keymap: None,
             control: None,
+            on_key: None,
         });
         let bridge_ptr = Box::into_raw(bridge) as isize;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, bridge_ptr);
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, video_wndproc as *const () as isize);
 
             let rid = RAWINPUTDEVICE {
                 usUsagePage: 0x01,
@@ -334,19 +363,26 @@ impl NativeVideoSurface {
         })
     }
 
-    pub fn bind_input(&self, keymap: Option<KeymapEngine>, control: Option<ScrcpyControlHandle>) {
-        if self.bridge_ptr == 0 {
+    pub fn bind_input(
+        &self,
+        keymap: Option<KeymapEngine>,
+        control: Option<ScrcpyControlHandle>,
+        on_key: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
+    ) {
+        if self.bridge_ptr == 0 || self.destroyed.load(Ordering::Relaxed) {
             return;
         }
         unsafe {
             let bridge = &mut *(self.bridge_ptr as *mut InputBridge);
             bridge.keymap = keymap;
             bridge.control = control;
+            bridge.on_key = on_key;
         }
     }
 
-    pub fn set_cursor_lock(&self, locked: bool) {
-        if self.bridge_ptr == 0 {
+    /// Must be called from the Win32 Main UI thread.
+    pub fn set_cursor_lock_ui_thread(&self, locked: bool) {
+        if self.bridge_ptr == 0 || self.destroyed.load(Ordering::Relaxed) {
             return;
         }
         unsafe {
@@ -365,7 +401,8 @@ impl NativeVideoSurface {
         }
     }
 
-    pub fn set_bounds(&self, x: i32, y: i32, width: i32, height: i32, visible: bool) {
+    /// Must be called from the Win32 Main UI thread; does not lock `self.inner`.
+    pub fn set_window_rect_ui_thread(&self, x: i32, y: i32, width: i32, height: i32, visible: bool) {
         if self.destroyed.load(Ordering::Relaxed) {
             return;
         }
@@ -373,7 +410,7 @@ impl NativeVideoSurface {
         let h = height.max(32);
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE);
             if self.bridge_ptr != 0 {
                 let bridge = &*(self.bridge_ptr as *const InputBridge);
                 if bridge.cursor_locked {
@@ -384,7 +421,6 @@ impl NativeVideoSurface {
                 }
             }
         }
-        self.resize(w as u32, h as u32);
     }
 
     pub fn set_shader_params(&self, sharpen: f32, vibrance: f32, fit_mode: FitMode) {
@@ -411,13 +447,12 @@ impl NativeVideoSurface {
         s.rtv = None;
         unsafe {
             s.context.ClearState();
-            let _ = s.swap_chain.ResizeBuffers(
-                2,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0),
-            );
+            let flags = if s.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0)
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
+            let _ = s.swap_chain.ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, flags);
             if let Ok(new_rtv) = create_rtv(&s.device, &s.swap_chain) {
                 s.rtv = Some(new_rtv);
             }
@@ -440,6 +475,8 @@ impl NativeVideoSurface {
             }
             s.frame = ff::av_frame_alloc();
             s.packet = ff::av_packet_alloc();
+            s.codec_id = codec_id;
+            s.hw_no_frame_packets = 0;
 
             if try_init_d3d11va(&mut s, codec) {
                 s.using_hw = true;
@@ -450,6 +487,7 @@ impl NativeVideoSurface {
                 s.decoder_mode = "CPU YUV420P + GPU Shader".into();
             }
             s.pending_config = None;
+            s.last_config = None;
             s.decoder_ready = true;
         }
         Ok(())
@@ -461,13 +499,20 @@ impl NativeVideoSurface {
             return;
         }
         if is_config {
+            s.last_config = Some(payload.to_vec());
             s.pending_config = Some(payload.to_vec());
             return;
         }
 
         let mut combined: Option<Vec<u8>> = None;
         let data = if is_keyframe {
-            if let Some(cfg) = s.pending_config.take() {
+            if let Some(cfg) = s.pending_config.take().or_else(|| {
+                if s.total_frames == 0 {
+                    s.last_config.clone()
+                } else {
+                    None
+                }
+            }) {
                 let mut v = Vec::with_capacity(cfg.len() + payload.len());
                 v.extend_from_slice(&cfg);
                 v.extend_from_slice(payload);
@@ -483,15 +528,46 @@ impl NativeVideoSurface {
         let t0 = Instant::now();
         unsafe {
             ff::av_packet_unref(s.packet);
-            let mut buf = data.to_vec();
-            (*s.packet).data = buf.as_mut_ptr();
-            (*s.packet).size = buf.len() as i32;
-            if ff::avcodec_send_packet(s.codec_ctx, s.packet) < 0 {
+            if ff::av_new_packet(s.packet, data.len() as i32) < 0 {
                 return;
             }
-            while ff::avcodec_receive_frame(s.codec_ctx, s.frame) >= 0 {
-                render_avframe(&mut s, t0.elapsed().as_secs_f64() * 1000.0);
-                ff::av_frame_unref(s.frame);
+            if !data.is_empty() {
+                ptr::copy_nonoverlapping(data.as_ptr(), (*s.packet).data, data.len());
+            }
+            let send_res = ff::avcodec_send_packet(s.codec_ctx, s.packet);
+            ff::av_packet_unref(s.packet);
+
+            let mut received_any = false;
+            if send_res >= 0 {
+                while ff::avcodec_receive_frame(s.codec_ctx, s.frame) >= 0 {
+                    received_any = true;
+                    render_avframe(&mut s, t0.elapsed().as_secs_f64() * 1000.0);
+                    ff::av_frame_unref(s.frame);
+                }
+            }
+
+            if s.using_hw && s.total_frames == 0 && !received_any {
+                s.hw_no_frame_packets += 1;
+                if send_res < 0 || s.hw_no_frame_packets >= 15 {
+                    let ff_id = if s.codec_id == 0x6832_3635 {
+                        ff::AVCodecID::AV_CODEC_ID_HEVC
+                    } else {
+                        ff::AVCodecID::AV_CODEC_ID_H264
+                    };
+                    let codec = ff::avcodec_find_decoder(ff_id);
+                    if !codec.is_null() {
+                        free_ffmpeg_decoder(&mut s);
+                        s.frame = ff::av_frame_alloc();
+                        s.packet = ff::av_packet_alloc();
+                        if init_software_decoder(&mut s, codec).is_ok() {
+                            s.using_hw = false;
+                            s.decoder_ready = true;
+                            s.decoder_mode = "CPU YUV420P + GPU Shader (Auto Fallback)".into();
+                            s.pending_config = s.last_config.clone();
+                            s.hw_no_frame_packets = 0;
+                        }
+                    }
+                }
             }
         }
     }
@@ -544,12 +620,15 @@ impl NativeVideoSurface {
         Ok(())
     }
 
-    pub fn destroy(&self) {
+    /// Must be called from the Win32 Main UI thread.
+    pub fn destroy_ui_thread(&self) {
         if self.destroyed.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.set_cursor_lock(false);
         unsafe {
+            let _ = ClipCursor(None);
+            while ShowCursor(true) < 0 {}
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
         if self.bridge_ptr != 0 {
@@ -637,10 +716,25 @@ unsafe fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     Ok((dev.unwrap(), ctx.unwrap()))
 }
 
-unsafe fn create_swap_chain(device: &ID3D11Device, hwnd: HWND, w: u32, h: u32) -> Result<IDXGISwapChain1> {
+unsafe fn create_swap_chain(device: &ID3D11Device, hwnd: HWND, w: u32, h: u32) -> Result<(IDXGISwapChain1, bool)> {
     let dxgi_dev: IDXGIDevice = device.cast()?;
     let adapter: IDXGIAdapter = dxgi_dev.GetAdapter()?;
     let factory: IDXGIFactory2 = adapter.GetParent()?;
+
+    let mut allow_tearing = false;
+    if let Ok(f5) = factory.cast::<IDXGIFactory5>() {
+        let mut support: u32 = 0;
+        if f5
+            .CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                &mut support as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+        {
+            allow_tearing = support != 0;
+        }
+    }
 
     let desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: w,
@@ -653,12 +747,16 @@ unsafe fn create_swap_chain(device: &ID3D11Device, hwnd: HWND, w: u32, h: u32) -
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
+        Flags: if allow_tearing {
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+        } else {
+            0
+        },
     };
 
     let sc = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
     let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-    Ok(sc)
+    Ok((sc, allow_tearing))
 }
 
 unsafe fn create_rtv(device: &ID3D11Device, sc: &IDXGISwapChain1) -> Result<ID3D11RenderTargetView> {
@@ -1043,10 +1141,15 @@ unsafe fn draw_quad(
     let sams = [Some(s.sampler.clone())];
     s.context.PSSetSamplers(0, Some(&sams));
     s.context.PSSetShaderResources(0, Some(srvs));
-    s.context.Draw(4, 0);
+    s.context.Draw(3, 0);
     s.context.PSSetShaderResources(0, Some(&[None, None, None]));
 
-    let _ = s.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+    let flags = if s.allow_tearing {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    };
+    let _ = s.swap_chain.Present(0, flags);
 }
 
 unsafe fn clear_screen(s: &D3D11EngineInner) {
@@ -1082,7 +1185,87 @@ unsafe fn free_ffmpeg_decoder(s: &mut D3D11EngineInner) {
     }
 }
 
+pub fn vk_to_dom_code(vk: u32, lparam: isize) -> Option<&'static str> {
+    let extended = (lparam & (1 << 24)) != 0;
+    let scancode = ((lparam >> 16) & 0xFF) as u32;
+    match vk {
+        0x41 => Some("KeyA"),
+        0x42 => Some("KeyB"),
+        0x43 => Some("KeyC"),
+        0x44 => Some("KeyD"),
+        0x45 => Some("KeyE"),
+        0x46 => Some("KeyF"),
+        0x47 => Some("KeyG"),
+        0x48 => Some("KeyH"),
+        0x49 => Some("KeyI"),
+        0x4A => Some("KeyJ"),
+        0x4B => Some("KeyK"),
+        0x4C => Some("KeyL"),
+        0x4D => Some("KeyM"),
+        0x4E => Some("KeyN"),
+        0x4F => Some("KeyO"),
+        0x50 => Some("KeyP"),
+        0x51 => Some("KeyQ"),
+        0x52 => Some("KeyR"),
+        0x53 => Some("KeyS"),
+        0x54 => Some("KeyT"),
+        0x55 => Some("KeyU"),
+        0x56 => Some("KeyV"),
+        0x57 => Some("KeyW"),
+        0x58 => Some("KeyX"),
+        0x59 => Some("KeyY"),
+        0x5A => Some("KeyZ"),
+        0x30 => Some("Digit0"),
+        0x31 => Some("Digit1"),
+        0x32 => Some("Digit2"),
+        0x33 => Some("Digit3"),
+        0x34 => Some("Digit4"),
+        0x35 => Some("Digit5"),
+        0x36 => Some("Digit6"),
+        0x37 => Some("Digit7"),
+        0x38 => Some("Digit8"),
+        0x39 => Some("Digit9"),
+        0x20 => Some("Space"),
+        0x09 => Some("Tab"),
+        0x1B => Some("Escape"),
+        0x0D => Some("Enter"),
+        0x08 => Some("Backspace"),
+        0x10 => Some(if scancode == 0x36 { "ShiftRight" } else { "ShiftLeft" }),
+        0x11 => Some(if extended { "ControlRight" } else { "ControlLeft" }),
+        0x12 => Some(if extended { "AltRight" } else { "AltLeft" }),
+        0x70 => Some("F1"),
+        0x71 => Some("F2"),
+        0x72 => Some("F3"),
+        0x73 => Some("F4"),
+        0x74 => Some("F5"),
+        0x75 => Some("F6"),
+        0x76 => Some("F7"),
+        0x77 => Some("F8"),
+        0x78 => Some("F9"),
+        0x79 => Some("F10"),
+        0x7A => Some("F11"),
+        0x7B => Some("F12"),
+        0xC0 => Some("Backquote"),
+        0x25 => Some("ArrowLeft"),
+        0x26 => Some("ArrowUp"),
+        0x27 => Some("ArrowRight"),
+        0x28 => Some("ArrowDown"),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
     let bridge_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if bridge_ptr == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1090,6 +1273,29 @@ unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     let bridge = &mut *(bridge_ptr as *mut InputBridge);
 
     match msg {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            if msg == WM_SYSKEYDOWN && vk == 0x73 {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            if (lparam.0 & (1 << 30)) == 0 {
+                if let Some(code) = vk_to_dom_code(vk, lparam.0) {
+                    if let Some(cb) = &bridge.on_key {
+                        cb(code, true);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let vk = wparam.0 as u32;
+            if let Some(code) = vk_to_dom_code(vk, lparam.0) {
+                if let Some(cb) = &bridge.on_key {
+                    cb(code, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_INPUT if bridge.cursor_locked => {
             let mut size: u32 = 0;
             let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
@@ -1189,10 +1395,7 @@ unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
-        _ => {
-            let orig: WNDPROC = std::mem::transmute(bridge.orig_wndproc);
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1209,4 +1412,21 @@ fn unpack_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vk_to_dom_code;
+
+    #[test]
+    fn maps_win32_virtual_keys_to_dom_codes() {
+        assert_eq!(vk_to_dom_code(0x57, 0), Some("KeyW"));
+        assert_eq!(vk_to_dom_code(0x31, 0), Some("Digit1"));
+        assert_eq!(vk_to_dom_code(0x20, 0), Some("Space"));
+        assert_eq!(vk_to_dom_code(0x77, 0), Some("F8"));
+        assert_eq!(vk_to_dom_code(0x11, 0), Some("ControlLeft"));
+        assert_eq!(vk_to_dom_code(0x11, 1 << 24), Some("ControlRight"));
+        assert_eq!(vk_to_dom_code(0x10, 0x2A << 16), Some("ShiftLeft"));
+        assert_eq!(vk_to_dom_code(0x10, 0x36 << 16), Some("ShiftRight"));
+    }
 }

@@ -72,6 +72,7 @@ interface AppStoreState {
   devices: DeviceInfo[];
   selectedSerial: string | null;
   sessionActive: boolean;
+  sessionStarting: boolean;
   sessionMode: string;
   recording: boolean;
   fullscreen: boolean;
@@ -108,6 +109,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   devices: [],
   selectedSerial: null,
   sessionActive: false,
+  sessionStarting: false,
   sessionMode: 'gaming',
   recording: false,
   fullscreen: false,
@@ -180,12 +182,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   startSession: async (mode) => {
+    if (get().sessionStarting) return;
     const serial = get().selectedSerial ?? get().devices[0]?.serial;
     if (!serial) {
       get().showToast('Connect an Android phone first');
       return;
     }
-    set({ selectedSerial: serial, sessionMode: mode, activeTab: 'viewport', sessionActive: true });
+    set({
+      selectedSerial: serial,
+      sessionMode: mode,
+      activeTab: 'viewport',
+      sessionActive: true,
+      sessionStarting: true,
+    });
     try {
       await invoke('start_session', {
         serial,
@@ -196,6 +205,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       set({ sessionActive: false, activeTab: 'hub' });
       get().pushLog(`Launch failed: ${String(e)}`);
       get().showToast(`Launch error: ${String(e)}`);
+    } finally {
+      set({ sessionStarting: false });
     }
   },
 

@@ -150,10 +150,33 @@ pub struct AppState {
     keymap: Mutex<Option<KeymapEngine>>,
     recorder: Arc<Mp4Recorder>,
     active_serial: Mutex<Option<String>>,
+    active_mode: Mutex<String>,
+    session_running: Arc<AtomicBool>,
+    session_starting: Arc<AtomicBool>,
     is_hevc: Arc<AtomicBool>,
     screen_off: Mutex<bool>,
     edit_mode: Mutex<bool>,
     last_video_bounds: Mutex<(i32, i32, i32, i32, bool)>,
+}
+
+struct AtomicResetGuard(Arc<AtomicBool>);
+impl Drop for AtomicResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn run_on_main_sync<T: Send + 'static>(
+    app: &AppHandle,
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| anyhow::anyhow!("run_on_main_thread failed: {e}"))?;
+    rx.recv()
+        .map_err(|_| anyhow::anyhow!("Main UI thread channel closed unexpectedly"))?
 }
 
 impl AppState {
@@ -188,6 +211,9 @@ impl AppState {
             keymap: Mutex::new(None),
             recorder: Arc::new(Mp4Recorder::new()),
             active_serial: Mutex::new(None),
+            active_mode: Mutex::new("gaming".into()),
+            session_running: Arc::new(AtomicBool::new(false)),
+            session_starting: Arc::new(AtomicBool::new(false)),
             is_hevc: Arc::new(AtomicBool::new(false)),
             screen_off: Mutex::new(false),
             edit_mode: Mutex::new(false),
@@ -315,8 +341,22 @@ async fn push_file(state: State<'_, Arc<AppState>>, serial: String, local_path: 
 }
 
 #[tauri::command]
-async fn pull_file(state: State<'_, Arc<AppState>>, serial: String, remote_path: String, local_path: String) -> Result<(), String> {
-    state.adb.pull(&serial, &remote_path, &PathBuf::from(local_path)).await.map_err(|e| e.to_string())
+async fn pull_file(state: State<'_, Arc<AppState>>, serial: String, remote_path: String, local_path: String) -> Result<String, String> {
+    let candidate = PathBuf::from(&local_path);
+    let dest = if candidate.is_absolute() {
+        candidate
+    } else {
+        let base = directories::UserDirs::new()
+            .and_then(|u| u.download_dir().map(|d| d.join("WASDPlusPro")))
+            .unwrap_or_else(|| state.recordings_dir.clone());
+        base.join(candidate)
+    };
+    state
+        .adb
+        .pull(&serial, &remote_path, &dest)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -381,6 +421,11 @@ async fn start_session(
     mode: String,
     profile_id: Option<String>,
 ) -> Result<(), String> {
+    if state.session_starting.swap(true, Ordering::SeqCst) {
+        return Err("Session is already starting".into());
+    }
+    let _start_guard = AtomicResetGuard(state.session_starting.clone());
+
     stop_session_internal(&app, state.inner()).await;
 
     {
@@ -389,6 +434,7 @@ async fn start_session(
             prefs.selected_profile_id = pid;
         }
         *state.active_serial.lock() = Some(serial.clone());
+        *state.active_mode.lock() = mode.clone();
         *state.screen_off.lock() = prefs.stream.turn_screen_off;
     }
 
@@ -404,23 +450,30 @@ async fn start_session(
     let main_win = app.get_webview_window("main").ok_or("Missing main window")?;
     let main_hwnd = main_win.hwnd().map_err(|e| e.to_string())?.0 as isize;
     let (bx, by, bw, bh, _) = *state.last_video_bounds.lock();
+    let bw_init = bw.max(64);
+    let bh_init = bh.max(64);
 
     let app_tel = app.clone();
     let surface = Arc::new(
-        NativeVideoSurface::create(
-            main_hwnd,
-            bx,
-            by,
-            bw.max(64),
-            bh.max(64),
-            Arc::new(move |vt: VideoTelemetry| {
-                let _ = app_tel.emit("video-telemetry", vt);
-            }),
-        )
+        run_on_main_sync(&app, move || {
+            NativeVideoSurface::create(
+                main_hwnd,
+                bx,
+                by,
+                bw_init,
+                bh_init,
+                Arc::new(move |vt: VideoTelemetry| {
+                    let _ = app_tel.emit("video-telemetry", vt);
+                }),
+            )
+        })
         .map_err(|e| e.to_string())?,
     );
     surface.set_shader_params(prefs.stream.sharpen, prefs.stream.vibrance, prefs.stream.fit_mode);
-    surface.set_bounds(bx, by, bw.max(64), bh.max(64), true);
+    let surf_pos = surface.clone();
+    let _ = app.run_on_main_thread(move || {
+        surf_pos.set_window_rect_ui_thread(bx, by, bw_init, bh_init, true);
+    });
     *state.video_surface.lock() = Some(surface.clone());
 
     let launch_mode = match mode.as_str() {
@@ -469,7 +522,7 @@ async fn start_session(
         mode: launch_mode,
     };
 
-    let session = ScrcpySession::start(
+    let session = match ScrcpySession::start(
         state.adb.clone(),
         opts,
         ScrcpyCallbacks {
@@ -507,20 +560,30 @@ async fn start_session(
         },
     )
     .await
-    .map_err(|e| e.to_string())?;
+    {
+        Ok(s) => s,
+        Err(e) => {
+            stop_session_internal(&app, state.inner()).await;
+            return Err(e.to_string());
+        }
+    };
 
     let control = session.control();
     *state.scrcpy_session.lock() = Some(session);
 
     let mut km = KeymapEngine::from_control(profile, prefs.mouse.clone(), control.clone());
     let surf_aim = surface.clone();
+    let app_ui_lock = app.clone();
     let st_aim = state.inner().clone();
     let app_aim = app.clone();
     let st_sc = state.inner().clone();
     let app_sc = app.clone();
     km.set_callbacks(
         Arc::new(move |locked| {
-            surf_aim.set_cursor_lock(locked);
+            let surf_lock = surf_aim.clone();
+            let _ = app_ui_lock.run_on_main_thread(move || {
+                surf_lock.set_cursor_lock_ui_thread(locked);
+            });
             st_aim.emit_overlay_state(&app_aim);
         }),
         Arc::new(move |_| {
@@ -529,7 +592,56 @@ async fn start_session(
     );
 
     let enable_keymap = mode == "gaming";
-    surface.bind_input(if enable_keymap { Some(km.clone()) } else { None }, Some(control));
+    let st_key = state.inner().clone();
+    let app_key = app.clone();
+    let km_key = km.clone();
+    let on_key: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |code: &str, down: bool| {
+        if down {
+            match code {
+                "F8" => {
+                    let next = {
+                        let mut p = st_key.prefs.lock();
+                        p.show_hud_overlay = !p.show_hud_overlay;
+                        let _ = save_json(&st_key.config_dir.join("preferences.json"), &*p);
+                        p.show_hud_overlay
+                    };
+                    st_key.emit_overlay_state(&app_key);
+                    let _ = app_key.emit("hotkey-toggle-hud", next);
+                    return;
+                }
+                "F9" => {
+                    let _ = app_key.emit("hotkey-screenshot", ());
+                    return;
+                }
+                "F11" => {
+                    let _ = app_key.emit("hotkey-fullscreen", ());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let is_ptt = {
+            let p = st_key.prefs.lock();
+            p.mic.push_to_talk && p.mic.push_to_talk_key.eq_ignore_ascii_case(code)
+        };
+        if is_ptt {
+            if let Some(mb) = st_key.mic_bridge.lock().as_ref() {
+                mb.set_ptt_held(down);
+            }
+        }
+        if enable_keymap && !*st_key.edit_mode.lock() {
+            if down {
+                km_key.handle_key_down(code);
+            } else {
+                km_key.handle_key_up(code);
+            }
+        }
+    });
+    surface.bind_input(
+        if enable_keymap { Some(km.clone()) } else { None },
+        Some(control),
+        Some(on_key),
+    );
     *state.keymap.lock() = Some(km);
 
     if prefs.mic.enabled && mode != "camera_back" && mode != "camera_front" {
@@ -544,10 +656,14 @@ async fn start_session(
         }
     }
 
+    state.session_running.store(true, Ordering::SeqCst);
+
     if let Some(hud) = app.get_webview_window("hud-overlay") {
         let _ = hud.set_ignore_cursor_events(true);
         if mode == "gaming" {
             let _ = hud.show();
+        } else {
+            let _ = hud.hide();
         }
     }
     state.emit_overlay_state(&app);
@@ -555,12 +671,16 @@ async fn start_session(
 }
 
 async fn stop_session_internal(app: &AppHandle, state: &Arc<AppState>) {
+    state.session_running.store(false, Ordering::SeqCst);
     if let Some(km) = state.keymap.lock().take() {
         km.set_aim_locked(false);
         km.release_all();
     }
     if let Some(vs) = state.video_surface.lock().take() {
-        vs.destroy();
+        let _ = run_on_main_sync(app, move || {
+            vs.destroy_ui_thread();
+            Ok(())
+        });
     }
     let mb = state.mic_bridge.lock().take();
     if let Some(mb) = mb {
@@ -586,7 +706,7 @@ async fn stop_session(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result
 }
 
 #[tauri::command]
-fn sync_video_bounds(
+async fn sync_video_bounds(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     x: i32,
@@ -596,11 +716,25 @@ fn sync_video_bounds(
     visible: bool,
 ) {
     *state.last_video_bounds.lock() = (x, y, width, height, visible);
-    if let Some(vs) = state.video_surface.lock().as_ref() {
-        vs.set_bounds(x, y, width, height, visible);
+    if let Some(vs) = state.video_surface.lock().as_ref().cloned() {
+        let vs_ui = vs.clone();
+        let _ = app.run_on_main_thread(move || {
+            vs_ui.set_window_rect_ui_thread(x, y, width, height, visible);
+        });
+        let rw = width.max(32) as u32;
+        let rh = height.max(32) as u32;
+        let _ = tokio::task::spawn_blocking(move || {
+            vs.resize(rw, rh);
+        })
+        .await;
     }
+    let show_hud = visible
+        && width >= 32
+        && height >= 32
+        && state.session_running.load(Ordering::Relaxed)
+        && *state.active_mode.lock() == "gaming";
     if let (Some(main), Some(hud)) = (app.get_webview_window("main"), app.get_webview_window("hud-overlay")) {
-        if visible && width >= 32 && height >= 32 {
+        if show_hud {
             if let Ok(inner_pos) = main.inner_position() {
                 let _ = hud.set_position(PhysicalPosition::new(inner_pos.x + x, inner_pos.y + y));
                 let _ = hud.set_size(PhysicalSize::new(width as u32, height as u32));
@@ -838,6 +972,40 @@ pub fn run() {
                 }
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    let app = window.app_handle();
+                    let st = app.state::<Arc<AppState>>().inner().clone();
+                    st.session_running.store(false, Ordering::SeqCst);
+                    if let Some(km) = st.keymap.lock().take() {
+                        km.set_aim_locked(false);
+                        km.release_all();
+                    }
+                    // Already running on Win32 Main UI Thread inside CloseRequested!
+                    if let Some(vs) = st.video_surface.lock().take() {
+                        vs.destroy_ui_thread();
+                    }
+                    *st.audio_player.lock() = None;
+                    let _ = st.recorder.stop();
+                    let mb = st.mic_bridge.lock().take();
+                    let sc = st.scrcpy_session.lock().take();
+                    if mb.is_some() || sc.is_some() {
+                        tauri::async_runtime::block_on(async {
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                                if let Some(m) = mb {
+                                    m.stop().await;
+                                }
+                                if let Some(s) = sc {
+                                    s.stop().await;
+                                }
+                            })
+                            .await;
+                        });
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             list_devices,

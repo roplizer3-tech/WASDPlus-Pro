@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   ArrowLeft,
   Bell,
@@ -26,6 +27,7 @@ import { getStrings } from '../i18n/strings';
 export function GamingViewport() {
   const {
     sessionActive,
+    sessionStarting,
     sessionMode,
     selectedSerial,
     videoTelemetry,
@@ -46,12 +48,14 @@ export function GamingViewport() {
   const slotRef = useRef<HTMLDivElement>(null);
   const [quickText, setQuickText] = useState('');
 
-  // Sync Native Direct3D11 Child HWND + Overlay Window pixel-perfectly to slot bounds
+  // Sync Native Direct3D11 Child HWND + Overlay Window pixel-perfectly to slot bounds & window movement
   useEffect(() => {
     const el = slotRef.current;
     if (!el) return;
+    let disposed = false;
 
     const sync = () => {
+      if (disposed) return;
       const r = el.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       invoke('sync_video_bounds', {
@@ -59,7 +63,7 @@ export function GamingViewport() {
         y: Math.round(r.top * dpr),
         width: Math.max(32, Math.round(r.width * dpr)),
         height: Math.max(32, Math.round(r.height * dpr)),
-        visible: sessionActive,
+        visible: useAppStore.getState().sessionActive,
       }).catch(() => {});
     };
 
@@ -67,27 +71,40 @@ export function GamingViewport() {
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     window.addEventListener('resize', sync);
+
+    let unlistenMove: (() => void) | null = null;
+    import('@tauri-apps/api/window')
+      .then(({ getCurrentWindow }) => getCurrentWindow().onMoved(() => sync()))
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenMove = fn;
+      })
+      .catch(() => {});
+
     return () => {
+      disposed = true;
       ro.disconnect();
       window.removeEventListener('resize', sync);
+      if (unlistenMove) unlistenMove();
       invoke('sync_video_bounds', { x: 0, y: 0, width: 32, height: 32, visible: false }).catch(() => {});
     };
   }, [sessionActive, fullscreen]);
 
-  // Global keyboard forwarding to native KeymapEngine + hotkeys (F8 / F9 / F11)
+  // Global keyboard forwarding + native video_wndproc hotkey listeners (F8 / F9 / F11)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (document.activeElement?.tagName === 'INPUT') return;
+      const st = useAppStore.getState();
       if (e.code === 'F8') {
         e.preventDefault();
-        const next = !prefs.showHudOverlay;
-        savePreferences({ ...prefs, showHudOverlay: next });
+        const next = !st.prefs.showHudOverlay;
+        st.savePreferences({ ...st.prefs, showHudOverlay: next });
         invoke('set_hud_visible', { visible: next }).catch(() => {});
         return;
       }
       if (e.code === 'F9') {
         e.preventDefault();
-        invoke<string>('take_screenshot').then((p) => showToast(`Saved ${p}`)).catch(() => {});
+        invoke<string>('take_screenshot').then((p) => st.showToast(`Saved ${p}`)).catch(() => {});
         return;
       }
       if (e.code === 'F11') {
@@ -95,7 +112,7 @@ export function GamingViewport() {
         toggleFullscreen();
         return;
       }
-      if (sessionMode === 'gaming' && !editMode) {
+      if (st.sessionMode === 'gaming' && !st.editMode) {
         invoke<boolean>('key_down', { code: e.code })
           .then((handled) => {
             if (handled) e.preventDefault();
@@ -106,21 +123,38 @@ export function GamingViewport() {
 
     const onKeyUp = (e: KeyboardEvent) => {
       if (document.activeElement?.tagName === 'INPUT') return;
-      if (sessionMode === 'gaming' && !editMode) {
+      const st = useAppStore.getState();
+      if (st.sessionMode === 'gaming' && !st.editMode) {
         invoke('key_up', { code: e.code }).catch(() => {});
       }
     };
+
+    const uHud = listen<boolean>('hotkey-toggle-hud', (e) => {
+      const st = useAppStore.getState();
+      st.setPrefs({ ...st.prefs, showHudOverlay: e.payload });
+    });
+    const uSnap = listen('hotkey-screenshot', () => {
+      const st = useAppStore.getState();
+      invoke<string>('take_screenshot').then((p) => st.showToast(`Saved ${p}`)).catch(() => {});
+    });
+    const uFs = listen('hotkey-fullscreen', () => {
+      toggleFullscreen();
+    });
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      uHud.then((f) => f());
+      uSnap.then((f) => f());
+      uFs.then((f) => f());
     };
-  });
+  }, []);
 
   const toggleFullscreen = async () => {
-    const next = !fullscreen;
+    const cur = useAppStore.getState().fullscreen;
+    const next = !cur;
     setFullscreen(next);
     try {
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
@@ -298,7 +332,17 @@ export function GamingViewport() {
       {/* Main Viewport + Compact Side Phone Dock */}
       <div className="flex-1 flex min-h-0">
         {/* Native D3D11 SwapChain Host Slot */}
-        <div ref={slotRef} className="flex-1 h-full bg-[#080B11]" />
+        <div ref={slotRef} className="flex-1 h-full bg-[#080B11] relative">
+          {(sessionStarting || videoTelemetry.totalFrames === 0) && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 pointer-events-none select-none text-center px-6">
+              <div className="w-9 h-9 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin" />
+              <div className="text-sm font-bold text-slate-200">
+                {sessionStarting ? 'جارٍ الاتصال بالهاتف وتجهيز البث...' : 'بانتظار أول إطار فيديو من الهاتف...'}
+              </div>
+              <div className="text-xs text-slate-500">Connecting to phone stream • Direct3D11</div>
+            </div>
+          )}
+        </div>
 
         {/* Slim Phone Control Dock */}
         {!fullscreen && (

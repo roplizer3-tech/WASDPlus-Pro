@@ -387,10 +387,15 @@ impl GameAudioPlayer {
 
         unsafe {
             ff::av_packet_unref(st.pkt);
-            let mut tmp = payload.to_vec();
-            (*st.pkt).data = tmp.as_mut_ptr();
-            (*st.pkt).size = tmp.len() as i32;
-            if ff::avcodec_send_packet(st.codec_ctx, st.pkt) < 0 {
+            if ff::av_new_packet(st.pkt, payload.len() as i32) < 0 {
+                return;
+            }
+            if !payload.is_empty() {
+                ptr::copy_nonoverlapping(payload.as_ptr(), (*st.pkt).data, payload.len());
+            }
+            let send_res = ff::avcodec_send_packet(st.codec_ctx, st.pkt);
+            ff::av_packet_unref(st.pkt);
+            if send_res < 0 {
                 return;
             }
             while ff::avcodec_receive_frame(st.codec_ctx, st.frame) >= 0 {
@@ -522,6 +527,7 @@ impl PcMicBridge {
         drop(listener);
 
         adb.push(&serial, &mic_jar_path, "/data/local/tmp/wasd-mic-server.jar").await?;
+        let _ = adb.run(&["-s", &serial, "shell", "pkill -f com.wasdplus.mic.MicServer || true"]).await;
         adb.forward(&serial, local_port, &sock_name).await?;
 
         let cmd = format!(
@@ -529,6 +535,7 @@ impl PcMicBridge {
         );
         let mut child = adb.spawn_shell(&serial, &cmd)?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Missing mic server stdout"))?;
+        let stderr = child.stderr.take();
 
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let mut ready_tx_opt = Some(ready_tx);
@@ -537,6 +544,18 @@ impl PcMicBridge {
         let pc_rms_read = pc_rms_shared.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_read = alive.clone();
+
+        if let Some(err) = stderr {
+            let alive_err = alive.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(err).lines();
+                while alive_err.load(Ordering::Relaxed) {
+                    if !matches!(lines.next_line().await, Ok(Some(_))) {
+                        break;
+                    }
+                }
+            });
+        }
 
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stdout).lines();
@@ -563,16 +582,37 @@ impl PcMicBridge {
             .await
             .map_err(|_| anyhow::anyhow!("Timed out waiting for WASD_MIC_READY"))??;
 
-        let tcp = TcpStream::connect(("127.0.0.1", local_port))?;
+        let mut tcp = TcpStream::connect(("127.0.0.1", local_port))?;
         tcp.set_nodelay(true)?;
-        let tcp_arc = Arc::new(Mutex::new(tcp));
+        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let alive_tcp = alive.clone();
+        std::thread::Builder::new()
+            .name("wasd-mic-tcp-tx".into())
+            .spawn(move || {
+                while alive_tcp.load(Ordering::Relaxed) {
+                    match pcm_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(buf) => {
+                            if let Err(e) = tcp.write_all(&buf) {
+                                if e.kind() != std::io::ErrorKind::TimedOut
+                                    && e.kind() != std::io::ErrorKind::WouldBlock
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
 
         let settings_arc = Arc::new(Mutex::new(settings.clone()));
         let ptt_held = Arc::new(AtomicBool::new(false));
         start_wasapi_mic_capture(
             &settings,
             rate,
-            tcp_arc,
+            pcm_tx,
             pc_rms_shared,
             settings_arc.clone(),
             ptt_held.clone(),
@@ -604,6 +644,10 @@ impl PcMicBridge {
         if let Some(mut child) = child {
             let _ = child.kill().await;
         }
+        let _ = self
+            .adb
+            .run(&["-s", &self.serial, "shell", "pkill -f com.wasdplus.mic.MicServer || true"])
+            .await;
         self.adb.remove_forward(&self.serial, self.port).await;
     }
 }
@@ -611,7 +655,7 @@ impl PcMicBridge {
 fn start_wasapi_mic_capture(
     init: &MicSettings,
     target_rate: u32,
-    tcp: Arc<Mutex<TcpStream>>,
+    pcm_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     pc_rms_out: Arc<Mutex<f64>>,
     settings: Arc<Mutex<MicSettings>>,
     ptt_held: Arc<AtomicBool>,
@@ -698,7 +742,7 @@ fn start_wasapi_mic_capture(
                             pcm_bytes.extend_from_slice(&v.to_le_bytes());
                         }
 
-                        let _ = tcp.lock().write_all(&pcm_bytes);
+                        let _ = pcm_tx.try_send(pcm_bytes);
                     },
                     |_| {},
                     None,

@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use wasd_adb::AdbClient;
 
@@ -375,11 +376,41 @@ impl ScrcpySession {
         }
 
         let cmd_str = args.join(" ");
-        let child = adb.spawn_shell(&opts.serial, &cmd_str)?;
+        let mut child = adb.spawn_shell(&opts.serial, &cmd_str)?;
 
         let callbacks = Arc::new(callbacks);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
+
+        if let Some(out) = child.stdout.take() {
+            let cb_l = callbacks.clone();
+            let alive_l = alive.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(out).lines();
+                while alive_l.load(Ordering::Relaxed) {
+                    match lines.next_line().await {
+                        Ok(Some(line)) if !line.trim().is_empty() => (cb_l.on_log)(line),
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+            });
+        }
+        if let Some(err) = child.stderr.take() {
+            let cb_l = callbacks.clone();
+            let alive_l = alive.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(err).lines();
+                while alive_l.load(Ordering::Relaxed) {
+                    match lines.next_line().await {
+                        Ok(Some(line)) if !line.trim().is_empty() => (cb_l.on_log)(format!("[scrcpy stderr] {line}")),
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+            });
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let dims = Arc::new(Mutex::new((1080u16, 2400u16)));
         let control = ScrcpyControlHandle {
             tx,
@@ -606,11 +637,21 @@ async fn connect_video_with_dummy(port: u16, alive: &AtomicBool) -> Result<TcpSt
         if !alive.load(Ordering::Relaxed) {
             anyhow::bail!("Session stopped");
         }
-        if let Ok(mut sock) = connect_tcp(port) {
+        let res = tokio::task::spawn_blocking(move || -> Option<TcpStream> {
+            let sock = connect_tcp(port).ok()?;
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(500)));
             let mut dummy = [0u8; 1];
-            if sock.read_exact(&mut dummy).is_ok() {
-                return Ok(sock);
+            let mut s = sock;
+            if s.read_exact(&mut dummy).is_ok() {
+                let _ = s.set_read_timeout(None);
+                Some(s)
+            } else {
+                None
             }
+        })
+        .await;
+        if let Ok(Some(sock)) = res {
+            return Ok(sock);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }

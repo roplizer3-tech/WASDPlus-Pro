@@ -23,6 +23,7 @@ export function HubPage() {
     setSelectedSerial,
     refreshDevices,
     startSession,
+    sessionStarting,
     prefs,
     profiles,
     savePreferences,
@@ -215,20 +216,20 @@ export function HubPage() {
             <div className="space-y-2.5 pt-1">
               <button
                 onClick={() => startSession('gaming')}
-                disabled={!selectedDev}
+                disabled={!selectedDev || sessionStarting}
                 className="w-full py-3.5 px-4 rounded-xl font-bold text-sm text-slate-950 flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-40 shadow-lg shadow-cyan-500/20"
                 style={{
                   background: 'linear-gradient(135deg, var(--accent-primary), var(--accent-emerald))',
                 }}
               >
                 <Gamepad2 className="w-5 h-5" />
-                {t.launchGaming}
+                {sessionStarting ? 'جارٍ الاتصال...' : t.launchGaming}
               </button>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   onClick={() => startSession('normal')}
-                  disabled={!selectedDev}
+                  disabled={!selectedDev || sessionStarting}
                   className="py-2.5 px-3 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
                 >
                   <Laptop className="w-4 h-4 text-cyan-400" />
@@ -236,7 +237,7 @@ export function HubPage() {
                 </button>
                 <button
                   onClick={() => startSession('virtual_display')}
-                  disabled={!selectedDev}
+                  disabled={!selectedDev || sessionStarting}
                   className="py-2.5 px-3 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
                 >
                   <MonitorSmartphone className="w-4 h-4 text-emerald-400" />
@@ -246,7 +247,7 @@ export function HubPage() {
 
               <button
                 onClick={() => startSession('camera_back')}
-                disabled={!selectedDev}
+                disabled={!selectedDev || sessionStarting}
                 className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
               >
                 <Camera className="w-4 h-4 text-amber-400" />

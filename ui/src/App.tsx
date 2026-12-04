@@ -52,10 +52,11 @@ export function App() {
       stopSession();
     });
     const u5 = listen<string>('phone-clipboard', async (e) => {
-      if (!useAppStore.getState().prefs.stream.clipboardSync || !e.payload) return;
+      const st = useAppStore.getState();
+      if (!st.prefs.stream.clipboardSync || !e.payload) return;
       try {
         await navigator.clipboard.writeText(e.payload);
-        showToast(t.syncClipboardAuto);
+        showToast(getStrings(st.prefs.language).syncClipboardAuto);
       } catch {}
     });
 
