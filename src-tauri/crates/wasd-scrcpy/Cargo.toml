@@ -1,0 +1,11 @@
+[package]
+name = "wasd-scrcpy"
+version = "4.0.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+byteorder = "1"
+parking_lot = "0.12"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt"] }
+wasd-adb = { path = "../wasd-adb" }

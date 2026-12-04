@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    ".",
+    "crates/wasd-adb",
+    "crates/wasd-scrcpy",
+    "crates/wasd-video",
+    "crates/wasd-recorder",
+    "crates/wasd-audio",
+    "crates/wasd-input",
+]
+resolver = "2"
+
+[package]
+name = "wasdplus-pro"
+version = "4.0.0"
+edition = "2021"
+description = "WASD+ Pro 2026 - Flagship Android Gaming & Productivity Studio"
+
+[lib]
+name = "wasdplus_pro_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+parking_lot = "0.12"
+directories = "5"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+wasd-adb = { path = "crates/wasd-adb" }
+wasd-scrcpy = { path = "crates/wasd-scrcpy" }
+wasd-video = { path = "crates/wasd-video" }
+wasd-recorder = { path = "crates/wasd-recorder" }
+wasd-audio = { path = "crates/wasd-audio" }
+wasd-input = { path = "crates/wasd-input" }

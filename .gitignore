@@ -1,16 +1,16 @@
-# Build outputs
-bin/
-obj/
+# Build & dependency outputs
+src-tauri/target/
+ui/node_modules/
+ui/dist/
+android/**/build/
 publish/
 dist-release/
 release/
 native-deps/
-android-mic-server/build/
 .vs/
-*.user
-*.suo
 *.tmp
 resources/wasd-mic-server.jar
+resources/wasd-companion.apk
 
-# Keep scrcpy-server tracked so CI always has exact v5.0.1 binary
+# Track scrcpy-server v5.0.1 binary
 !resources/scrcpy-server

@@ -1,0 +1,227 @@
+import { create } from 'zustand';
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppPreferences,
+  DeviceInfo,
+  KeymapProfile,
+  MicTelemetry,
+  VideoTelemetry,
+} from '../types/wasd';
+
+export type NavTab = 'hub' | 'viewport' | 'apps' | 'files' | 'recordings' | 'settings';
+
+export const DEFAULT_PREFS: AppPreferences = {
+  language: 'ar',
+  theme: 'obsidian',
+  selectedProfileId: 'pubg',
+  showHudOverlay: true,
+  overlayOpacity: 0.82,
+  autoInstallCompanion: false,
+  stream: {
+    maxSize: 1280,
+    maxFps: 60,
+    bitRateMbps: 12,
+    videoCodec: 'h264',
+    fitMode: 'fit',
+    sharpen: 0.25,
+    vibrance: 0.15,
+    turnScreenOff: false,
+    stayAwake: true,
+    showTouches: false,
+    clipboardSync: true,
+    virtualDisplayWidth: 1920,
+    virtualDisplayHeight: 1080,
+  },
+  mouse: {
+    sensitivityX: 1.0,
+    sensitivityY: 1.0,
+    adsMultiplier: 0.65,
+    recoilAssist: 0.0,
+    aimToggleKey: 'ControlLeft',
+    freeLookKey: 'AltLeft',
+    invertY: false,
+  },
+  audio: {
+    gameAudioEnabled: true,
+    gameVolume: 1.0,
+    audioSource: 'output',
+    eq: { preset: 'footsteps', bandsDb: [-2.5, -1.0, 1.5, 5.5, 3.5] },
+  },
+  mic: {
+    enabled: true,
+    inputDeviceIndex: -1,
+    sampleRate: 16000,
+    gain: 1.6,
+    noiseGateDb: -48,
+    aiDenoise: true,
+    pushToTalk: false,
+    pushToTalkKey: 'KeyV',
+    muted: false,
+    passthroughOutputIndex: -1,
+  },
+  crosshair: {
+    enabled: true,
+    style: 'cross',
+    color: '#00E5FF',
+    size: 16,
+  },
+};
+
+interface AppStoreState {
+  activeTab: NavTab;
+  devices: DeviceInfo[];
+  selectedSerial: string | null;
+  sessionActive: boolean;
+  sessionMode: string;
+  recording: boolean;
+  fullscreen: boolean;
+  editMode: boolean;
+  prefs: AppPreferences;
+  profiles: KeymapProfile[];
+  videoTelemetry: VideoTelemetry;
+  micTelemetry: MicTelemetry;
+  logs: string[];
+  toast: string | null;
+
+  setActiveTab: (tab: NavTab) => void;
+  setSelectedSerial: (serial: string | null) => void;
+  setPrefs: (prefs: AppPreferences) => void;
+  setProfiles: (profiles: KeymapProfile[]) => void;
+  setVideoTelemetry: (vt: VideoTelemetry) => void;
+  setMicTelemetry: (mt: MicTelemetry) => void;
+  setRecording: (rec: boolean) => void;
+  setFullscreen: (fs: boolean) => void;
+  setEditMode: (editing: boolean) => void;
+  pushLog: (line: string) => void;
+  showToast: (msg: string) => void;
+
+  bootstrap: () => Promise<void>;
+  refreshDevices: () => Promise<void>;
+  startSession: (mode: string) => Promise<void>;
+  stopSession: () => Promise<void>;
+  savePreferences: (prefs: AppPreferences) => Promise<void>;
+  saveProfiles: (profiles: KeymapProfile[]) => Promise<void>;
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  activeTab: 'hub',
+  devices: [],
+  selectedSerial: null,
+  sessionActive: false,
+  sessionMode: 'gaming',
+  recording: false,
+  fullscreen: false,
+  editMode: false,
+  prefs: DEFAULT_PREFS,
+  profiles: [],
+  videoTelemetry: {
+    fps: 0,
+    decodeLatencyMs: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    decoderMode: 'D3D11VA Ready',
+    totalFrames: 0,
+  },
+  micTelemetry: {
+    serverRunning: false,
+    androidSocketConnected: false,
+    pcInputRmsNorm: 0,
+    androidRxBytes: 0,
+    androidRxRms: 0,
+    androidRxPeak: 0,
+    activeAndroidRecordings: 0,
+    submixActiveOnAndroid: false,
+    activeSourcesRaw: 'none',
+    statusMessage: 'Idle',
+  },
+  logs: [],
+  toast: null,
+
+  setActiveTab: (tab) => set({ activeTab: tab }),
+  setSelectedSerial: (serial) => set({ selectedSerial: serial }),
+  setPrefs: (prefs) => set({ prefs }),
+  setProfiles: (profiles) => set({ profiles }),
+  setVideoTelemetry: (videoTelemetry) => set({ videoTelemetry }),
+  setMicTelemetry: (micTelemetry) => set({ micTelemetry }),
+  setRecording: (recording) => set({ recording }),
+  setFullscreen: (fullscreen) => set({ fullscreen }),
+  setEditMode: (editMode) => set({ editMode }),
+  pushLog: (line) =>
+    set((s) => ({ logs: [...s.logs.slice(-80), `[${new Date().toLocaleTimeString()}] ${line}`] })),
+  showToast: (msg) => {
+    set({ toast: msg });
+    setTimeout(() => {
+      if (get().toast === msg) set({ toast: null });
+    }, 3200);
+  },
+
+  bootstrap: async () => {
+    try {
+      const [prefs, profiles] = await Promise.all([
+        invoke<AppPreferences>('load_preferences'),
+        invoke<KeymapProfile[]>('load_profiles'),
+      ]);
+      set({ prefs, profiles });
+    } catch {
+      // Running in unit tests / browser preview
+    }
+    await get().refreshDevices();
+  },
+
+  refreshDevices: async () => {
+    try {
+      const devices = await invoke<DeviceInfo[]>('list_devices');
+      const cur = get().selectedSerial;
+      const next = cur && devices.some((d) => d.serial === cur) ? cur : devices[0]?.serial ?? null;
+      set({ devices, selectedSerial: next });
+    } catch (e) {
+      get().pushLog(`ADB error: ${String(e)}`);
+    }
+  },
+
+  startSession: async (mode) => {
+    const serial = get().selectedSerial ?? get().devices[0]?.serial;
+    if (!serial) {
+      get().showToast('Connect an Android phone first');
+      return;
+    }
+    set({ selectedSerial: serial, sessionMode: mode, activeTab: 'viewport', sessionActive: true });
+    try {
+      await invoke('start_session', {
+        serial,
+        mode,
+        profileId: get().prefs.selectedProfileId,
+      });
+    } catch (e) {
+      set({ sessionActive: false, activeTab: 'hub' });
+      get().pushLog(`Launch failed: ${String(e)}`);
+      get().showToast(`Launch error: ${String(e)}`);
+    }
+  },
+
+  stopSession: async () => {
+    try {
+      await invoke('stop_session');
+    } finally {
+      set({ sessionActive: false, recording: false, editMode: false, activeTab: 'hub' });
+    }
+  },
+
+  savePreferences: async (prefs) => {
+    set({ prefs });
+    try {
+      await invoke('save_preferences', { prefs });
+    } catch (e) {
+      get().pushLog(`Save prefs failed: ${String(e)}`);
+    }
+  },
+
+  saveProfiles: async (profiles) => {
+    set({ profiles });
+    try {
+      await invoke('save_profiles', { profiles });
+    } catch (e) {
+      get().pushLog(`Save profiles failed: ${String(e)}`);
+    }
+  },
+}));

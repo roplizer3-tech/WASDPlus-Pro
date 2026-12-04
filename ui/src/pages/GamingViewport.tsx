@@ -1,0 +1,369 @@
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import {
+  ArrowLeft,
+  Bell,
+  Camera,
+  Circle,
+  ClipboardPaste,
+  Eye,
+  EyeOff,
+  Home,
+  LayoutGrid,
+  Maximize2,
+  Mic,
+  MicOff,
+  MonitorOff,
+  Power,
+  RotateCw,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { useAppStore } from '../stores/appStore';
+import { getStrings } from '../i18n/strings';
+
+export function GamingViewport() {
+  const {
+    sessionActive,
+    sessionMode,
+    selectedSerial,
+    videoTelemetry,
+    micTelemetry,
+    recording,
+    fullscreen,
+    editMode,
+    prefs,
+    setRecording,
+    setFullscreen,
+    setEditMode,
+    savePreferences,
+    stopSession,
+    showToast,
+  } = useAppStore();
+
+  const t = getStrings(prefs.language);
+  const slotRef = useRef<HTMLDivElement>(null);
+  const [quickText, setQuickText] = useState('');
+
+  // Sync Native Direct3D11 Child HWND + Overlay Window pixel-perfectly to slot bounds
+  useEffect(() => {
+    const el = slotRef.current;
+    if (!el) return;
+
+    const sync = () => {
+      const r = el.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      invoke('sync_video_bounds', {
+        x: Math.round(r.left * dpr),
+        y: Math.round(r.top * dpr),
+        width: Math.max(32, Math.round(r.width * dpr)),
+        height: Math.max(32, Math.round(r.height * dpr)),
+        visible: sessionActive,
+      }).catch(() => {});
+    };
+
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    window.addEventListener('resize', sync);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', sync);
+      invoke('sync_video_bounds', { x: 0, y: 0, width: 32, height: 32, visible: false }).catch(() => {});
+    };
+  }, [sessionActive, fullscreen]);
+
+  // Global keyboard forwarding to native KeymapEngine + hotkeys (F8 / F9 / F11)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (document.activeElement?.tagName === 'INPUT') return;
+      if (e.code === 'F8') {
+        e.preventDefault();
+        const next = !prefs.showHudOverlay;
+        savePreferences({ ...prefs, showHudOverlay: next });
+        invoke('set_hud_visible', { visible: next }).catch(() => {});
+        return;
+      }
+      if (e.code === 'F9') {
+        e.preventDefault();
+        invoke<string>('take_screenshot').then((p) => showToast(`Saved ${p}`)).catch(() => {});
+        return;
+      }
+      if (e.code === 'F11') {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+      if (sessionMode === 'gaming' && !editMode) {
+        invoke<boolean>('key_down', { code: e.code })
+          .then((handled) => {
+            if (handled) e.preventDefault();
+          })
+          .catch(() => {});
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (document.activeElement?.tagName === 'INPUT') return;
+      if (sessionMode === 'gaming' && !editMode) {
+        invoke('key_up', { code: e.code }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  });
+
+  const toggleFullscreen = async () => {
+    const next = !fullscreen;
+    setFullscreen(next);
+    try {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      await getCurrentWindow().setFullscreen(next);
+    } catch {}
+  };
+
+  const toggleRecord = async () => {
+    try {
+      if (!recording) {
+        const path = await invoke<string>('start_recording');
+        setRecording(true);
+        showToast(`REC → ${path}`);
+      } else {
+        const path = await invoke<string | null>('stop_recording');
+        setRecording(false);
+        if (path) showToast(`Saved MP4: ${path}`);
+      }
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
+  const toggleMicMute = () => {
+    savePreferences({ ...prefs, mic: { ...prefs.mic, muted: !prefs.mic.muted } });
+  };
+
+  const toggleEditOverlay = async () => {
+    const next = !editMode;
+    setEditMode(next);
+    await invoke('set_overlay_edit_mode', { editing: next }).catch(() => {});
+  };
+
+  const handleDragDropUpload = async (e: React.DragEvent) => {
+    e.preventDefault();
+    if (!selectedSerial) return;
+    const files = Array.from(e.dataTransfer.files);
+    for (const file of files) {
+      const filePath = (file as File & { path?: string }).path;
+      if (!filePath) continue;
+      try {
+        if (file.name.toLowerCase().endsWith('.apk')) {
+          showToast(`Installing ${file.name}...`);
+          const res = await invoke<string>('install_apk', { serial: selectedSerial, path: filePath });
+          showToast(`APK Installed: ${res}`);
+        } else {
+          await invoke('push_file', {
+            serial: selectedSerial,
+            localPath: filePath,
+            remotePath: `/sdcard/Download/${file.name}`,
+          });
+          showToast(`Sent ${file.name} → /sdcard/Download`);
+        }
+      } catch (err) {
+        showToast(String(err));
+      }
+    }
+  };
+
+  return (
+    <div
+      className="h-full flex flex-col bg-black relative"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={handleDragDropUpload}
+    >
+      {/* Slim Glass Command HUD Bar */}
+      <div className="h-12 px-3 glass-panel border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 overflow-x-auto">
+          <div className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-mono font-bold text-emerald-300">
+            {videoTelemetry.fps.toFixed(0)} FPS • {videoTelemetry.decodeLatencyMs.toFixed(1)}ms
+          </div>
+          <div className="hidden md:block text-[11px] font-mono text-slate-400">
+            {videoTelemetry.decoderMode}
+          </div>
+
+          {/* Live Dual Mic Waveform Pill (PC -> Phone) */}
+          <div className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 flex items-center gap-2">
+            <button onClick={toggleMicMute} className="cursor-pointer" title="Toggle Mic Mute">
+              {prefs.mic.muted ? (
+                <MicOff className="w-3.5 h-3.5 text-rose-400" />
+              ) : (
+                <Mic className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+            </button>
+            <div className="w-10 h-1.5 bg-black/60 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-cyan-400 transition-all duration-75"
+                style={{ width: `${Math.round(micTelemetry.pcInputRmsNorm * 100)}%` }}
+              />
+            </div>
+            <span className="text-[10px] text-slate-500">→</span>
+            <div className="w-10 h-1.5 bg-black/60 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-400 transition-all duration-75"
+                style={{ width: `${Math.min(100, Math.round((micTelemetry.androidRxRms / 8000) * 100))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {sessionMode === 'gaming' && (
+            <>
+              <button
+                onClick={() => {
+                  const next = !prefs.showHudOverlay;
+                  savePreferences({ ...prefs, showHudOverlay: next });
+                  invoke('set_hud_visible', { visible: next }).catch(() => {});
+                }}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/5 hover:bg-white/10 border border-white/10 flex items-center gap-1.5 cursor-pointer"
+              >
+                {prefs.showHudOverlay ? <EyeOff className="w-3.5 h-3.5 text-cyan-400" /> : <Eye className="w-3.5 h-3.5 text-slate-400" />}
+                <span className="hidden xl:inline">{prefs.showHudOverlay ? t.hideKeys : t.showKeys}</span>
+              </button>
+              <button
+                onClick={toggleEditOverlay}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 cursor-pointer ${
+                  editMode
+                    ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                    : 'bg-white/5 hover:bg-white/10 border-white/10'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden lg:inline">{t.keymapStudio}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            onClick={toggleRecord}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 cursor-pointer ${
+              recording
+                ? 'bg-rose-500/25 border-rose-500 text-rose-300 animate-pulse'
+                : 'bg-white/5 hover:bg-white/10 border-white/10'
+            }`}
+          >
+            <Circle className="w-3.5 h-3.5 fill-current" />
+            <span className="hidden lg:inline">{recording ? t.recordStop : t.recordStart}</span>
+          </button>
+
+          <button
+            onClick={() => invoke<string>('take_screenshot').then((p) => showToast(`Saved ${p}`)).catch(() => {})}
+            className="px-2 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 cursor-pointer"
+            title={t.screenshot}
+          >
+            <Camera className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={() => invoke('send_android_action', { action: 'toggle_screen' })}
+            className="px-2 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 cursor-pointer"
+            title={t.screenOff}
+          >
+            <MonitorOff className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={toggleFullscreen}
+            className="px-2 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 cursor-pointer"
+            title={t.fullscreen}
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            onClick={stopSession}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 border border-rose-500/40 flex items-center gap-1 cursor-pointer"
+          >
+            <Power className="w-3.5 h-3.5" />
+            {t.disconnect}
+          </button>
+        </div>
+      </div>
+
+      {/* Main Viewport + Compact Side Phone Dock */}
+      <div className="flex-1 flex min-h-0">
+        {/* Native D3D11 SwapChain Host Slot */}
+        <div ref={slotRef} className="flex-1 h-full bg-[#080B11]" />
+
+        {/* Slim Phone Control Dock */}
+        {!fullscreen && (
+          <div className="w-12 glass-panel border-s border-white/10 flex flex-col items-center py-3 gap-2.5 shrink-0">
+            <button onClick={() => invoke('send_android_action', { action: 'back' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Back">
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <button onClick={() => invoke('send_android_action', { action: 'home' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Home">
+              <Home className="w-4 h-4" />
+            </button>
+            <button onClick={() => invoke('send_android_action', { action: 'recents' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Recents">
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+            <div className="w-6 border-t border-white/10 my-1" />
+            <button onClick={() => invoke('send_android_action', { action: 'vol_up' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Volume +">
+              <Volume2 className="w-4 h-4" />
+            </button>
+            <button onClick={() => invoke('send_android_action', { action: 'vol_down' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Volume -">
+              <VolumeX className="w-4 h-4" />
+            </button>
+            <button onClick={() => invoke('send_android_action', { action: 'rotate' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Rotate">
+              <RotateCw className="w-4 h-4" />
+            </button>
+            <button onClick={() => invoke('send_android_action', { action: 'notifications' })} className="p-2 rounded-lg hover:bg-white/10 cursor-pointer" title="Notifications">
+              <Bell className="w-4 h-4" />
+            </button>
+            <button
+              onClick={async () => {
+                try {
+                  const txt = await navigator.clipboard.readText();
+                  if (txt) {
+                    await invoke('set_clipboard', { text: txt, paste: true });
+                    showToast('Clipboard pasted to Android');
+                  }
+                } catch {}
+              }}
+              className="p-2 rounded-lg hover:bg-white/10 cursor-pointer"
+              title={t.sendClipboard}
+            >
+              <ClipboardPaste className="w-4 h-4 text-cyan-400" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Quick Text Injection Footer (useful for Arabic/English chat while playing) */}
+      {!fullscreen && sessionMode !== 'camera_back' && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!quickText.trim()) return;
+            invoke('inject_text', { text: quickText }).catch(() => {});
+            setQuickText('');
+          }}
+          className="h-9 px-3 glass-panel border-t border-white/10 flex items-center gap-2 shrink-0"
+        >
+          <input
+            value={quickText}
+            onChange={(e) => setQuickText(e.target.value)}
+            placeholder="أرسل نص مباشر للهاتف (Enter) / Quick Type to Android..."
+            className="flex-1 bg-transparent text-xs focus:outline-none text-slate-200 placeholder:text-slate-500"
+          />
+          <span className="text-[10px] text-slate-500">Drop APK or File anywhere to install/transfer</span>
+        </form>
+      )}
+    </div>
+  );
+}

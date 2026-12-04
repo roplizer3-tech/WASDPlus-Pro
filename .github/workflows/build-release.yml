@@ -1,4 +1,4 @@
-name: Build & Release WASD+ Pro Native
+name: Build & Release WASD+ Pro 2026 (v4.0)
 
 on:
   push:
@@ -17,10 +17,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 9 SDK
-        uses: actions/setup-dotnet@v4
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
         with:
-          dotnet-version: '9.0.x'
+          workspaces: src-tauri
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -28,51 +38,73 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Build Android Mic Server v2 (DEX)
-        shell: pwsh
-        run: ./scripts/build-mic-server.ps1
-
-      - name: Download FFmpeg 7.1.1 Shared & ADB Platform Tools
-        shell: pwsh
-        run: ./scripts/setup-native-deps.ps1
-
-      - name: Restore & Run Unit Tests
+      - name: Build Android Mic Server v2 (DEX) & Companion APK
         shell: pwsh
         run: |
-          dotnet restore WASDPlusPro.sln
-          dotnet test WASDPlusPro.sln -c Release --verbosity normal
+          ./scripts/build-mic-server.ps1
+          ./scripts/build-companion-apk.ps1
 
-      - name: Publish Self-Contained x64 Application
+      - name: Download FFmpeg 7.1.1 SDK & ADB Platform Tools
         shell: pwsh
         run: |
-          dotnet publish src/WASDPlus.App/WASDPlus.App.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o publish
+          ./scripts/setup-native-deps.ps1
+          $sdk = Join-Path $PWD 'native-deps\ffmpeg-sdk'
+          $bin = Join-Path $sdk 'bin'
+          $inc = Join-Path $sdk 'include'
+          $lib = Join-Path $sdk 'lib'
+          "FFMPEG_DIR=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FFMPEG_INCLUDE_DIR=$inc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FFMPEG_LIB_DIR=$lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (-not (Test-Path (Join-Path $llvm 'libclang.dll'))) {
+            $found = Get-ChildItem 'C:\' -Filter 'libclang.dll' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $llvm = $found.DirectoryName }
+          }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Frontend Install, Typecheck, Test & Build
+        shell: pwsh
+        run: |
+          Push-Location ui
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+          Pop-Location
+
+      - name: Run Rust Core Workspace Tests
+        shell: pwsh
+        run: cargo test --workspace --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri Release Binary
+        shell: pwsh
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Assemble Release Bundle & Package ZIP + Setup EXE
+        shell: pwsh
+        run: |
           New-Item -ItemType Directory -Force -Path publish\resources, publish\ffmpeg, publish\tools, dist-release | Out-Null
+          Copy-Item src-tauri\target\release\wasdplus-pro.exe publish\WASDPlusPro.exe -Force
           Copy-Item resources\scrcpy-server publish\resources\scrcpy-server -Force
           Copy-Item resources\wasd-mic-server.jar publish\resources\wasd-mic-server.jar -Force
+          Copy-Item resources\wasd-companion.apk publish\resources\wasd-companion.apk -Force
+          Copy-Item native-deps\ffmpeg\*.dll publish\ -Force
           Copy-Item native-deps\ffmpeg\*.dll publish\ffmpeg\ -Force
           Copy-Item native-deps\adb\* publish\tools\ -Force
 
-      - name: Package Portable ZIP
-        shell: pwsh
-        run: |
-          Compress-Archive -Path publish\* -DestinationPath dist-release\WASDPlusPro-win-x64-portable.zip -Force
+          Compress-Archive -Path publish\* -DestinationPath dist-release\WASDPlusPro-v4.0.0-win-x64-portable.zip -Force
 
-      - name: Build Windows Installer (Inno Setup)
-        shell: pwsh
-        run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { $iscc = "iscc" }
           & $iscc installer\WASDPlusPro.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: List Release Outputs
-        shell: pwsh
-        run: Get-ChildItem dist-release | Select-Object Name, Length
+          Get-ChildItem dist-release | Select-Object Name, Length
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: WASDPlusPro-win-x64
+          name: WASDPlusPro-v4-win-x64
           path: dist-release/*
 
       - name: Publish GitHub Release on Tag

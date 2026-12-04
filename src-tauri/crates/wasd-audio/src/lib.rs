@@ -1,0 +1,743 @@
+use anyhow::Result;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ffmpeg_sys_next as ff;
+use nnnoiseless::DenoiseState;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::AsyncBufReadExt;
+use wasd_adb::AdbClient;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub index: i32,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqSettings {
+    pub preset: String, // "flat" | "footsteps" | "bass" | "vocal" | "custom"
+    pub bands_db: [f32; 5], // 120Hz, 400Hz, 1kHz, 3.2kHz, 8kHz
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            preset: "footsteps".into(),
+            bands_db: [-2.5, -1.0, 1.5, 5.5, 3.5],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSettings {
+    pub game_audio_enabled: bool,
+    pub game_volume: f32,
+    pub audio_source: String,
+    pub eq: EqSettings,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            game_audio_enabled: true,
+            game_volume: 1.0,
+            audio_source: "output".into(),
+            eq: EqSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicSettings {
+    pub enabled: bool,
+    pub input_device_index: i32,
+    pub sample_rate: u32,
+    pub gain: f32,
+    pub noise_gate_db: f32,
+    pub ai_denoise: bool,
+    pub push_to_talk: bool,
+    pub push_to_talk_key: String,
+    pub muted: bool,
+    pub passthrough_output_index: i32,
+}
+
+impl Default for MicSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            input_device_index: -1,
+            sample_rate: 16000,
+            gain: 1.6,
+            noise_gate_db: -48.0,
+            ai_denoise: true,
+            push_to_talk: false,
+            push_to_talk_key: "KeyV".into(),
+            muted: false,
+            passthrough_output_index: -1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MicTelemetry {
+    pub server_running: bool,
+    pub android_socket_connected: bool,
+    pub pc_input_rms_norm: f64,
+    pub android_rx_bytes: u64,
+    pub android_rx_rms: i32,
+    pub android_rx_peak: i32,
+    pub active_android_recordings: i32,
+    pub submix_active_on_android: bool,
+    pub active_sources_raw: String,
+    pub status_message: String,
+}
+
+/// Peaking biquad filter for 5-band real-time game EQ
+#[derive(Debug, Clone)]
+pub struct BiquadFilter {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: [f32; 2],
+    z2: [f32; 2],
+}
+
+impl BiquadFilter {
+    pub fn peaking(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
+        if gain_db.abs() < 0.05 {
+            return Self {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+                z1: [0.0; 2],
+                z2: [0.0; 2],
+            };
+        }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / sample_rate;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, ch: usize, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1[ch];
+        self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+        self.z2[ch] = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+pub struct EqBank {
+    filters: [BiquadFilter; 5],
+}
+
+impl EqBank {
+    const FREQS: [f32; 5] = [120.0, 400.0, 1000.0, 3200.0, 8000.0];
+
+    pub fn new(sample_rate: f32, bands_db: &[f32; 5]) -> Self {
+        Self {
+            filters: [
+                BiquadFilter::peaking(sample_rate, Self::FREQS[0], 1.1, bands_db[0]),
+                BiquadFilter::peaking(sample_rate, Self::FREQS[1], 1.1, bands_db[1]),
+                BiquadFilter::peaking(sample_rate, Self::FREQS[2], 1.1, bands_db[2]),
+                BiquadFilter::peaking(sample_rate, Self::FREQS[3], 1.2, bands_db[3]),
+                BiquadFilter::peaking(sample_rate, Self::FREQS[4], 1.0, bands_db[4]),
+            ],
+        }
+    }
+
+    pub fn process_stereo_interleaved(&mut self, samples: &mut [f32], gain: f32) {
+        for frame in samples.chunks_exact_mut(2) {
+            let mut l = frame[0];
+            let mut r = frame[1];
+            for f in &mut self.filters {
+                l = f.process(0, l);
+                r = f.process(1, r);
+            }
+            frame[0] = (l * gain).clamp(-1.0, 1.0);
+            frame[1] = (r * gain).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+pub fn list_capture_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = vec![AudioDeviceInfo {
+        index: -1,
+        name: "System Default Microphone".into(),
+        is_default: true,
+    }];
+    let host = cpal::default_host();
+    if let Ok(devs) = host.input_devices() {
+        for (i, d) in devs.enumerate() {
+            out.push(AudioDeviceInfo {
+                index: i as i32,
+                name: d.name().unwrap_or_else(|_| format!("Microphone #{i}")),
+                is_default: false,
+            });
+        }
+    }
+    out
+}
+
+pub fn list_render_devices() -> Vec<AudioDeviceInfo> {
+    let mut out = vec![AudioDeviceInfo {
+        index: -1,
+        name: "Disabled (Direct AudioPolicy)".into(),
+        is_default: true,
+    }];
+    let host = cpal::default_host();
+    if let Ok(devs) = host.output_devices() {
+        for (i, d) in devs.enumerate() {
+            out.push(AudioDeviceInfo {
+                index: i as i32,
+                name: d.name().unwrap_or_else(|_| format!("Speaker #{i}")),
+                is_default: false,
+            });
+        }
+    }
+    out
+}
+
+struct OpusState {
+    codec_ctx: *mut ff::AVCodecContext,
+    swr_ctx: *mut ff::SwrContext,
+    frame: *mut ff::AVFrame,
+    pkt: *mut ff::AVPacket,
+    out_buf: *mut f32,
+    out_cap: usize,
+    out_rate: u32,
+}
+
+unsafe impl Send for OpusState {}
+
+pub struct GameAudioPlayer {
+    ring: Arc<Mutex<VecDeque<f32>>>,
+    settings: Arc<Mutex<AudioSettings>>,
+    eq: Arc<Mutex<EqBank>>,
+    decoder: Mutex<Option<OpusState>>,
+    _stream: Option<cpal::Stream>,
+}
+
+impl GameAudioPlayer {
+    pub fn start(settings: AudioSettings) -> Result<Self> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| anyhow::anyhow!("No default WASAPI output device"))?;
+
+        let cfg = device.default_output_config()?;
+        let out_rate = cfg.sample_rate().0;
+        let out_channels = cfg.channels() as usize;
+
+        let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(48000)));
+        let eq = Arc::new(Mutex::new(EqBank::new(48000.0, &settings.eq.bands_db)));
+        let settings_arc = Arc::new(Mutex::new(settings));
+
+        let ring_c = ring.clone();
+        let stream = device.build_output_stream(
+            &cfg.into(),
+            move |data: &mut [f32], _| {
+                let mut q = ring_c.lock();
+                if out_channels == 2 {
+                    for s in data.iter_mut() {
+                        *s = q.pop_front().unwrap_or(0.0);
+                    }
+                } else {
+                    for frame in data.chunks_mut(out_channels) {
+                        let l = q.pop_front().unwrap_or(0.0);
+                        let r = q.pop_front().unwrap_or(l);
+                        for (ci, sample) in frame.iter_mut().enumerate() {
+                            *sample = if ci == 0 { l } else if ci == 1 { r } else { 0.0 };
+                        }
+                    }
+                }
+            },
+            |_| {},
+            None,
+        )?;
+        stream.play()?;
+
+        let dec = Self::init_opus(None, out_rate)?;
+        Ok(Self {
+            ring,
+            settings: settings_arc,
+            eq,
+            decoder: Mutex::new(Some(dec)),
+            _stream: Some(stream),
+        })
+    }
+
+    pub fn update_settings(&self, new_settings: AudioSettings) {
+        *self.eq.lock() = EqBank::new(48000.0, &new_settings.eq.bands_db);
+        *self.settings.lock() = new_settings;
+    }
+
+    fn init_opus(extradata: Option<&[u8]>, out_rate: u32) -> Result<OpusState> {
+        unsafe {
+            let codec = ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_OPUS);
+            if codec.is_null() {
+                anyhow::bail!("Opus decoder not found in FFmpeg");
+            }
+            let ctx = ff::avcodec_alloc_context3(codec);
+            (*ctx).sample_rate = 48000;
+            ff::av_channel_layout_default(&mut (*ctx).ch_layout, 2);
+            if let Some(extra) = extradata {
+                if !extra.is_empty() {
+                    let buf = ff::av_malloc(extra.len() + ff::AV_INPUT_BUFFER_PADDING_SIZE as usize) as *mut u8;
+                    ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
+                    ptr::write_bytes(buf.add(extra.len()), 0, ff::AV_INPUT_BUFFER_PADDING_SIZE as usize);
+                    (*ctx).extradata = buf;
+                    (*ctx).extradata_size = extra.len() as i32;
+                }
+            }
+            let err = ff::avcodec_open2(ctx, codec, ptr::null_mut());
+            if err < 0 {
+                let mut c = ctx;
+                ff::avcodec_free_context(&mut c);
+                anyhow::bail!("avcodec_open2(Opus) failed: {err}");
+            }
+            Ok(OpusState {
+                codec_ctx: ctx,
+                swr_ctx: ptr::null_mut(),
+                frame: ff::av_frame_alloc(),
+                pkt: ff::av_packet_alloc(),
+                out_buf: ptr::null_mut(),
+                out_cap: 0,
+                out_rate,
+            })
+        }
+    }
+
+    pub fn submit_packet(&self, payload: &[u8], is_config: bool) {
+        let mut guard = self.decoder.lock();
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if is_config {
+            let rate = st.out_rate;
+            if let Ok(new_dec) = Self::init_opus(Some(payload), rate) {
+                Self::free_opus(st);
+                *st = new_dec;
+            }
+            return;
+        }
+
+        unsafe {
+            ff::av_packet_unref(st.pkt);
+            let mut tmp = payload.to_vec();
+            (*st.pkt).data = tmp.as_mut_ptr();
+            (*st.pkt).size = tmp.len() as i32;
+            if ff::avcodec_send_packet(st.codec_ctx, st.pkt) < 0 {
+                return;
+            }
+            while ff::avcodec_receive_frame(st.codec_ctx, st.frame) >= 0 {
+                let nb = (*st.frame).nb_samples;
+                if nb > 0 {
+                    if st.swr_ctx.is_null() {
+                        let mut out_layout = std::mem::zeroed::<ff::AVChannelLayout>();
+                        ff::av_channel_layout_default(&mut out_layout, 2);
+                        let mut swr: *mut ff::SwrContext = ptr::null_mut();
+                        let src_rate = (*st.frame).sample_rate.max(48000);
+                        let src_fmt = std::mem::transmute::<i32, ff::AVSampleFormat>((*st.frame).format);
+                        if ff::swr_alloc_set_opts2(
+                            &mut swr,
+                            &out_layout,
+                            ff::AVSampleFormat::AV_SAMPLE_FMT_FLT,
+                            st.out_rate as i32,
+                            &(*st.frame).ch_layout,
+                            src_fmt,
+                            src_rate,
+                            0,
+                            ptr::null_mut(),
+                        ) >= 0 && ff::swr_init(swr) >= 0
+                        {
+                            st.swr_ctx = swr;
+                        }
+                    }
+
+                    if !st.swr_ctx.is_null() {
+                        let max_out = (nb as usize * st.out_rate as usize / 48000) + 128;
+                        let needed_floats = max_out * 2;
+                        if needed_floats > st.out_cap {
+                            if !st.out_buf.is_null() {
+                                ff::av_free(st.out_buf as *mut _);
+                            }
+                            st.out_buf = ff::av_malloc(needed_floats * 4) as *mut f32;
+                            st.out_cap = needed_floats;
+                        }
+                        let mut dst = st.out_buf as *mut u8;
+                        let conv = ff::swr_convert(
+                            st.swr_ctx,
+                            &mut dst,
+                            max_out as i32,
+                            (*st.frame).extended_data as *mut *const u8,
+                            nb,
+                        );
+                        if conv > 0 {
+                            let mut samples = std::slice::from_raw_parts(st.out_buf, (conv as usize) * 2).to_vec();
+                            let s = self.settings.lock().clone();
+                            if !s.game_audio_enabled {
+                                samples.fill(0.0);
+                            } else {
+                                self.eq.lock().process_stereo_interleaved(&mut samples, s.game_volume);
+                            }
+                            let mut q = self.ring.lock();
+                            // Cap jitter buffer at ~120ms
+                            let max_q = (st.out_rate as usize * 2) / 8;
+                            while q.len() + samples.len() > max_q {
+                                q.pop_front();
+                            }
+                            q.extend(samples);
+                        }
+                    }
+                }
+                ff::av_frame_unref(st.frame);
+            }
+        }
+    }
+
+    fn free_opus(st: &mut OpusState) {
+        unsafe {
+            if !st.out_buf.is_null() {
+                ff::av_free(st.out_buf as *mut _);
+                st.out_buf = ptr::null_mut();
+            }
+            if !st.swr_ctx.is_null() {
+                ff::swr_free(&mut st.swr_ctx);
+            }
+            if !st.pkt.is_null() {
+                ff::av_packet_free(&mut st.pkt);
+            }
+            if !st.frame.is_null() {
+                ff::av_frame_free(&mut st.frame);
+            }
+            if !st.codec_ctx.is_null() {
+                ff::avcodec_free_context(&mut st.codec_ctx);
+            }
+        }
+    }
+}
+
+impl Drop for GameAudioPlayer {
+    fn drop(&mut self) {
+        if let Some(mut st) = self.decoder.lock().take() {
+            Self::free_opus(&mut st);
+        }
+    }
+}
+
+pub struct PcMicBridge {
+    adb: AdbClient,
+    serial: String,
+    port: u16,
+    alive: Arc<AtomicBool>,
+    ptt_held: Arc<AtomicBool>,
+    settings: Arc<Mutex<MicSettings>>,
+    server_child: Mutex<Option<tokio::process::Child>>,
+    _capture_stream: Option<cpal::Stream>,
+}
+
+impl PcMicBridge {
+    pub async fn start<F>(
+        adb: AdbClient,
+        mic_jar_path: PathBuf,
+        serial: String,
+        settings: MicSettings,
+        on_telemetry: F,
+    ) -> Result<Self>
+    where
+        F: Fn(MicTelemetry) + Send + Sync + 'static,
+    {
+        let rate = if settings.sample_rate == 48000 { 48000 } else { 16000 };
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let sock_name = format!("wasd_mic_{id:08x}");
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let local_port = listener.local_addr()?.port();
+        drop(listener);
+
+        adb.push(&serial, &mic_jar_path, "/data/local/tmp/wasd-mic-server.jar").await?;
+        adb.forward(&serial, local_port, &sock_name).await?;
+
+        let cmd = format!(
+            "CLASSPATH=/data/local/tmp/wasd-mic-server.jar app_process / com.wasdplus.mic.MicServer {sock_name} {rate}"
+        );
+        let mut child = adb.spawn_shell(&serial, &cmd)?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("Missing mic server stdout"))?;
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut ready_tx_opt = Some(ready_tx);
+        let on_tel = Arc::new(on_telemetry);
+        let pc_rms_shared = Arc::new(Mutex::new(0.0f64));
+        let pc_rms_read = pc_rms_shared.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_read = alive.clone();
+
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !alive_read.load(Ordering::Relaxed) {
+                    break;
+                }
+                if line.starts_with("WASD_MIC_READY") {
+                    if let Some(tx) = ready_tx_opt.take() {
+                        let _ = tx.send(());
+                    }
+                    continue;
+                }
+                if let Some(mut tel) = parse_mic_stats_line(&line) {
+                    tel.server_running = true;
+                    tel.pc_input_rms_norm = *pc_rms_read.lock();
+                    tel.status_message = "Streaming PC Mic → Android".into();
+                    on_tel(tel);
+                }
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(6), ready_rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("Timed out waiting for WASD_MIC_READY"))??;
+
+        let tcp = TcpStream::connect(("127.0.0.1", local_port))?;
+        tcp.set_nodelay(true)?;
+        let tcp_arc = Arc::new(Mutex::new(tcp));
+
+        let settings_arc = Arc::new(Mutex::new(settings.clone()));
+        let ptt_held = Arc::new(AtomicBool::new(false));
+        let capture_stream = start_wasapi_mic_capture(
+            &settings,
+            rate,
+            tcp_arc,
+            pc_rms_shared,
+            settings_arc.clone(),
+            ptt_held.clone(),
+        )?;
+
+        Ok(Self {
+            adb,
+            serial,
+            port: local_port,
+            alive,
+            ptt_held,
+            settings: settings_arc,
+            server_child: Mutex::new(Some(child)),
+            _capture_stream: Some(capture_stream),
+        })
+    }
+
+    pub fn update_settings(&self, s: MicSettings) {
+        *self.settings.lock() = s;
+    }
+
+    pub fn set_ptt_held(&self, held: bool) {
+        self.ptt_held.store(held, Ordering::Relaxed);
+    }
+
+    pub async fn stop(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(mut child) = self.server_child.lock().take() {
+            let _ = child.kill().await;
+        }
+        self.adb.remove_forward(&self.serial, self.port).await;
+    }
+}
+
+fn start_wasapi_mic_capture(
+    init: &MicSettings,
+    target_rate: u32,
+    tcp: Arc<Mutex<TcpStream>>,
+    pc_rms_out: Arc<Mutex<f64>>,
+    settings: Arc<Mutex<MicSettings>>,
+    ptt_held: Arc<AtomicBool>,
+) -> Result<cpal::Stream> {
+    let host = cpal::default_host();
+    let device = if init.input_device_index >= 0 {
+        host.input_devices()?
+            .nth(init.input_device_index as usize)
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    }
+    .ok_or_else(|| anyhow::anyhow!("No microphone device available"))?;
+
+    let cfg = device.default_input_config()?;
+    let in_rate = cfg.sample_rate().0;
+    let in_channels = cfg.channels() as usize;
+
+    let mut denoise = DenoiseState::new();
+    let mut ring_48k: Vec<f32> = Vec::with_capacity(2048);
+
+    let stream = device.build_input_stream(
+        &cfg.into(),
+        move |data: &[f32], _| {
+            let s = settings.lock().clone();
+            let ptt = ptt_held.load(Ordering::Relaxed);
+            let muted = !s.enabled || s.muted || (s.push_to_talk && !ptt);
+
+            // Convert interleaved channels to mono
+            let mono_in: Vec<f32> = data
+                .chunks_exact(in_channels)
+                .map(|ch| ch.iter().sum::<f32>() / (in_channels as f32))
+                .collect();
+
+            // Resample to 48kHz for AI RNNoise
+            let resampled_48k = resample_linear(&mono_in, in_rate, 48000);
+            ring_48k.extend(resampled_48k);
+
+            let mut cleaned_48k = Vec::new();
+            let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
+            let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
+
+            while ring_48k.len() >= DenoiseState::FRAME_SIZE {
+                for (i, x) in ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
+                    frame_in[i] = x * 32767.0;
+                }
+                if s.ai_denoise {
+                    denoise.process_frame(&mut frame_out, &frame_in);
+                } else {
+                    frame_out = frame_in;
+                }
+                for y in frame_out {
+                    cleaned_48k.push((y / 32767.0) * s.gain);
+                }
+            }
+
+            if cleaned_48k.is_empty() {
+                return;
+            }
+
+            let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
+            let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
+            *pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 2.8).clamp(0.0, 1.0) };
+
+            let gate_open = !muted && rms >= gate_amp;
+            let final_mono = if target_rate == 48000 {
+                cleaned_48k
+            } else {
+                resample_linear(&cleaned_48k, 48000, target_rate)
+            };
+
+            let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
+            for sample in final_mono {
+                let v: i16 = if gate_open {
+                    (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+                } else {
+                    0
+                };
+                pcm_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+
+            let _ = tcp.lock().write_all(&pcm_bytes);
+        },
+        |_| {},
+        None,
+    )?;
+
+    stream.play()?;
+    Ok(stream)
+}
+
+pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if input.is_empty() || src_rate == dst_rate {
+        return input.to_vec();
+    }
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos.floor() as usize).min(input.len() - 1);
+        let next = (idx + 1).min(input.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        out.push(input[idx] * (1.0 - frac) + input[next] * frac);
+    }
+    out
+}
+
+pub fn parse_mic_stats_line(line: &str) -> Option<MicTelemetry> {
+    if !line.starts_with("WASD_MIC_STATS ") {
+        return None;
+    }
+    let mut t = MicTelemetry::default();
+    for tok in line.split_whitespace().skip(1) {
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "connected" => t.android_socket_connected = v == "1",
+                "rxBytes" => t.android_rx_bytes = v.parse().unwrap_or(0),
+                "rxRms" => t.android_rx_rms = v.parse().unwrap_or(0),
+                "rxPeak" => t.android_rx_peak = v.parse().unwrap_or(0),
+                "activeRec" => t.active_android_recordings = v.parse().unwrap_or(0),
+                "submixActive" => t.submix_active_on_android = v == "1",
+                "sources" => t.active_sources_raw = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    Some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mic_stats_line() {
+        let line = "WASD_MIC_STATS connected=1 rxBytes=32640 rxRms=11327 rxPeak=16000 activeRec=1 submixActive=1 sources=7@25";
+        let tel = parse_mic_stats_line(line).unwrap();
+        assert!(tel.android_socket_connected);
+        assert_eq!(tel.android_rx_bytes, 32640);
+        assert_eq!(tel.android_rx_rms, 11327);
+        assert_eq!(tel.active_sources_raw, "7@25");
+    }
+
+    #[test]
+    fn eq_and_rnnoise_process_without_nan() {
+        let mut eq = EqBank::new(48000.0, &EqSettings::default().bands_db);
+        let mut buf: Vec<f32> = (0..960).map(|i| ((i as f32) * 0.05).sin() * 0.4).collect();
+        eq.process_stereo_interleaved(&mut buf, 1.0);
+        assert!(buf.iter().all(|s| s.is_finite()));
+
+        let mut denoise = DenoiseState::new();
+        let inp = [0.0f32; DenoiseState::FRAME_SIZE];
+        let mut out = [0.0f32; DenoiseState::FRAME_SIZE];
+        let vad = denoise.process_frame(&mut out, &inp);
+        assert!(vad.is_finite());
+    }
+}

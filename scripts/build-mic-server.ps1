@@ -1,9 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$javaSrc = Join-Path $root 'android-mic-server\src\com\wasdplus\mic\MicServer.java'
+$javaSrc = Join-Path $root 'android\mic-server\src\com\wasdplus\mic\MicServer.java'
 $outJar = Join-Path $root 'resources\wasd-mic-server.jar'
-$buildDir = Join-Path $root 'android-mic-server\build'
+$buildDir = Join-Path $root 'android\mic-server\build'
 
 if (-not (Test-Path $javaSrc)) {
     throw "Missing MicServer.java at $javaSrc"

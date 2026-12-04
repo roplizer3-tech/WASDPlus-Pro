@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="obsidian"] {
+  --bg-canvas: #080b11;
+  --bg-surface: #0f141f;
+  --bg-card: #151c2b;
+  --bg-card-hover: #1b2437;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --accent-primary: #00e5ff;
+  --accent-emerald: #00e676;
+  --accent-danger: #ff4d6d;
+  --accent-warn: #ffb300;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+}
+
+[data-theme="graphite"] {
+  --bg-canvas: #111215;
+  --bg-surface: #181a1f;
+  --bg-card: #1f2229;
+  --bg-card-hover: #272b34;
+  --border-subtle: rgba(161, 161, 170, 0.16);
+  --accent-primary: #60a5fa;
+  --accent-emerald: #34d399;
+  --accent-danger: #fb7185;
+  --accent-warn: #fbbf24;
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: "Cairo", "Segoe UI", "Inter", system-ui, sans-serif;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow: hidden;
+  user-select: none;
+}
+
+body.overlay-mode,
+body.overlay-mode #root {
+  background: transparent !important;
+}
+
+.glass-panel {
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(18px);
+  border: 1px solid var(--border-subtle);
+}
+
+.esports-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.15s ease;
+}
+
+.esports-card:hover {
+  border-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
+}
+
+input[type="range"] {
+  accent-color: var(--accent-primary);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
