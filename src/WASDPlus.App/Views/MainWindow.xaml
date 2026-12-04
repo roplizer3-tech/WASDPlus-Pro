@@ -1,0 +1,168 @@
+<Window x:Class="WASDPlus.App.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WASD+ Pro — Native Esports Gaming Bridge"
+        Width="1280"
+        Height="780"
+        MinWidth="920"
+        MinHeight="600"
+        WindowStartupLocation="CenterScreen"
+        Background="#0B0E14">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition x:Name="TopBarRow" Height="54" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Slim Esports Top Command Bar -->
+        <Border x:Name="TopBarBorder" Grid.Row="0" Background="#101520" BorderBrush="#232E44" BorderThickness="0,0,0,1" Padding="14,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Brand + Active Device + Telemetry -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="#182235" BorderBrush="#00E5FF" BorderThickness="1" CornerRadius="8" Padding="9,4" Margin="0,0,12,0">
+                        <TextBlock Text="WASD+ PRO" FontWeight="Black" FontSize="13" Foreground="#00E5FF" />
+                    </Border>
+                    <TextBlock x:Name="TxtTopStatus" Text="Ready" VerticalAlignment="Center" FontSize="12.5" Foreground="#CBD5E1" Margin="0,0,14,0" />
+                    <Border x:Name="PillPerf" Visibility="Collapsed" Background="#161E2E" CornerRadius="7" Padding="9,4" Margin="0,0,8,0">
+                        <TextBlock x:Name="TxtPerfStats" Text="60 FPS • 1.2ms • D3D11VA" FontSize="11.5" FontWeight="SemiBold" Foreground="#00E676" />
+                    </Border>
+                    <!-- Live PC -> Phone Mic Pill -->
+                    <Border x:Name="PillMic" Visibility="Collapsed" Background="#161E2E" BorderBrush="#28354D" BorderThickness="1" CornerRadius="7" Padding="8,4" Margin="0,0,8,0">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse x:Name="MicDot" Width="8" Height="8" Fill="#00E676" Margin="0,0,6,0" />
+                            <TextBlock x:Name="TxtMicStatus" Text="PC Mic" FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,8,0" />
+                            <Border Width="42" Height="6" Background="#0B0E14" CornerRadius="3" ClipToBounds="True" Margin="0,0,4,0">
+                                <Border x:Name="MicPcBar" Width="0" HorizontalAlignment="Left" Background="#00E5FF" CornerRadius="3" />
+                            </Border>
+                            <TextBlock Text="→" FontSize="10" Foreground="#64748B" Margin="0,0,4,0" />
+                            <Border Width="42" Height="6" Background="#0B0E14" CornerRadius="3" ClipToBounds="True">
+                                <Border x:Name="MicPhoneBar" Width="0" HorizontalAlignment="Left" Background="#00E676" CornerRadius="3" />
+                            </Border>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Gaming Controls (right) -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnMuteMic" Visibility="Collapsed" Content="Mic On" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnToggleMicMuteClick" />
+                    <Button x:Name="BtnToggleKeys" Visibility="Collapsed" Content="إخفاء الأزرار (F8)" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnToggleKeysClick" />
+                    <Button x:Name="BtnEditKeymap" Visibility="Collapsed" Content="تعديل الأزرار" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnEditKeymapClick" />
+                    <Button x:Name="BtnBack" Visibility="Collapsed" Content="↩ Back" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnAndroidBackClick" />
+                    <Button x:Name="BtnHome" Visibility="Collapsed" Content="⌂ Home" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnAndroidHomeClick" />
+                    <Button x:Name="BtnScreenOff" Visibility="Collapsed" Content="Screen Off" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnToggleScreenOffClick" />
+                    <Button x:Name="BtnFullscreen" Visibility="Collapsed" Content="F11" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnFullscreenClick" />
+                    <Button x:Name="BtnSettings" Content="الإعدادات" Style="{StaticResource HudPillButton}" Margin="0,0,6,0" Click="OnOpenSettingsClick" />
+                    <Button x:Name="BtnDisconnect" Visibility="Collapsed" Content="إنهاء" Style="{StaticResource DangerPillButton}" Click="OnDisconnectClick" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Stage 1: Quick-Connect Hub -->
+        <Grid x:Name="HubView" Grid.Row="1" Margin="32">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.2*" />
+                <ColumnDefinition Width="24" />
+                <ColumnDefinition Width="1*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Column: Devices & Connect -->
+            <Border Grid.Column="0" Style="{StaticResource CardBorder}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Margin="0,0,0,18">
+                        <TextBlock x:Name="TxtHubTitle" Text="WASD+ Pro — منصة اللعب الاحترافية" FontSize="24" FontWeight="Bold" Foreground="#F8FAFC" />
+                        <TextBlock x:Name="TxtHubSubtitle" Text="بث عتادي D3D11VA • ماوس Raw Input • مايك الكمبيوتر عبر WASAPI" FontSize="13" Foreground="#00E5FF" Margin="0,4,0,0" />
+                    </StackPanel>
+
+                    <DockPanel Grid.Row="1" Margin="0,0,0,10">
+                        <TextBlock x:Name="TxtDevicesLabel" Text="الأجهزة المتصلة" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button x:Name="BtnWifi" Content="تفعيل Wi-Fi" Style="{StaticResource HudPillButton}" Margin="0,0,8,0" Click="OnEnableWifiClick" />
+                            <Button x:Name="BtnRefresh" Content="تحديث" Style="{StaticResource HudPillButton}" Click="OnRefreshDevicesClick" />
+                        </StackPanel>
+                    </DockPanel>
+
+                    <ListBox Grid.Row="2" x:Name="LstDevices" Background="#101520" BorderBrush="#26324A" BorderThickness="1" Padding="6" Foreground="White">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="#182233" BorderBrush="#2A3954" BorderThickness="1" CornerRadius="9" Padding="12,10" Margin="0,0,0,6">
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Right" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Border Background="#0E2E26" CornerRadius="6" Padding="8,3">
+                                                <TextBlock Text="{Binding Connection}" Foreground="#00E676" FontWeight="Bold" FontSize="11" />
+                                            </Border>
+                                        </StackPanel>
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Model}" FontSize="14.5" FontWeight="Bold" Foreground="#F8FAFC" />
+                                            <TextBlock Foreground="#94A3B8" FontSize="12" Margin="0,2,0,0">
+                                                <Run Text="Android " />
+                                                <Run Text="{Binding AndroidVersion, Mode=OneWay}" />
+                                                <Run Text="  •  " />
+                                                <Run Text="{Binding Width, Mode=OneWay}" />
+                                                <Run Text="×" />
+                                                <Run Text="{Binding Height, Mode=OneWay}" />
+                                                <Run Text="  •  🔋 " />
+                                                <Run Text="{Binding BatteryLevel, Mode=OneWay}" />
+                                                <Run Text="%" />
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+
+                    <TextBlock Grid.Row="3" x:Name="TxtNoDeviceHint" Text="وصّل موبايلك بكابل USB وفعّل تصحيح أخطاء USB ثم اضغط تحديث." Foreground="#94A3B8" FontSize="12" Margin="0,10,0,0" TextWrapping="Wrap" />
+                </Grid>
+            </Border>
+
+            <!-- Right Column: Game Profile & Launch -->
+            <Border Grid.Column="2" Style="{StaticResource CardBorder}">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <TextBlock Grid.Row="0" x:Name="TxtProfileLabel" Text="بروفايل اللعبة" FontSize="16" FontWeight="Bold" Margin="0,0,0,12" />
+
+                    <StackPanel Grid.Row="1" Margin="0,0,0,16">
+                        <ComboBox x:Name="CmbProfiles" DisplayMemberPath="Name" Margin="0,0,0,14" />
+                        <Border Background="#111826" BorderBrush="#24314A" BorderThickness="1" CornerRadius="10" Padding="12">
+                            <StackPanel>
+                                <TextBlock Text="مزايا الجيل الثالث Native:" Foreground="#00E5FF" FontWeight="Bold" FontSize="12.5" Margin="0,0,0,6" />
+                                <TextBlock Text="• فك تشفير D3D11VA عتادي مباشر بدون نسخ للذاكرة" Foreground="#CBD5E1" FontSize="12" Margin="0,2" />
+                                <TextBlock Text="• تحكم ماوس Raw Input حقيقي + إخفاء الأزرار بـ F8" Foreground="#CBD5E1" FontSize="12" Margin="0,2" />
+                                <TextBlock Text="• مايك الكمبيوتر عبر WASAPI مع مؤشر وصول حي للأندرويد" Foreground="#CBD5E1" FontSize="12" Margin="0,2" />
+                                <TextBlock Text="• صوت اللعبة + ملء الشاشة الحقيقي F11" Foreground="#CBD5E1" FontSize="12" Margin="0,2" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <TextBox Grid.Row="2" x:Name="TxtLogBox" IsReadOnly="True" VerticalScrollBarVisibility="Auto" Background="#0D1119" BorderBrush="#232E44" Foreground="#94A3B8" FontFamily="Consolas" FontSize="11" Padding="8" TextWrapping="Wrap" />
+
+                    <Button Grid.Row="3" x:Name="BtnLaunch" Content="ابدأ اللعب الآن" Style="{StaticResource PrimaryCtaButton}" Margin="0,16,0,0" Height="46" Click="OnLaunchClick" />
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Stage 2: Native Direct3D 11 Gaming Viewport -->
+        <Grid x:Name="ViewportContainer" Grid.Row="1" Visibility="Collapsed" Background="#070A10">
+            <ContentControl x:Name="VideoHostSlot" />
+        </Grid>
+    </Grid>
+</Window>

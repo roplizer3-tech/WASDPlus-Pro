@@ -1,0 +1,240 @@
+<Window x:Class="WASDPlus.App.Views.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Settings"
+        Width="740"
+        Height="580"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        Background="#0B0E14">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock x:Name="TitleHeader" Text="الإعدادات الاحترافية / Pro Settings" FontSize="20" FontWeight="Bold" Foreground="#00E5FF" Margin="0,0,0,12" />
+
+        <TabControl Grid.Row="1">
+            <!-- Tab 1: Video -->
+            <TabItem x:Name="TabVideoItem" Header="الفيديو والأداء">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8,14">
+                    <StackPanel>
+                        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="220" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="أقصى دقة للبث (Max Resolution)" VerticalAlignment="Center" Margin="0,6" />
+                                <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CmbResolution" Margin="0,6">
+                                    <ComboBoxItem Content="720p (الأسرع)" Tag="960" />
+                                    <ComboBoxItem Content="1080p (متوازن مثالي)" Tag="1280" />
+                                    <ComboBoxItem Content="FHD+ (1600)" Tag="1600" />
+                                    <ComboBoxItem Content="الدقة الكاملة (Native)" Tag="0" />
+                                </ComboBox>
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="معدل الإطارات (Max FPS)" VerticalAlignment="Center" Margin="0,6" />
+                                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbMaxFps" Margin="0,6">
+                                    <ComboBoxItem Content="60 FPS" Tag="60" />
+                                    <ComboBoxItem Content="90 FPS" Tag="90" />
+                                    <ComboBoxItem Content="120 FPS" Tag="120" />
+                                </ComboBox>
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" VerticalAlignment="Center" Margin="0,6">
+                                    <Run Text="معدل البت (Bitrate Mbps): " />
+                                    <Run x:Name="TxtBitrateVal" Text="12" Foreground="#00E5FF" FontWeight="Bold" />
+                                </TextBlock>
+                                <Slider Grid.Row="2" Grid.Column="1" x:Name="SldBitrate" Minimum="4" Maximum="30" TickFrequency="2" IsSnapToTickEnabled="True" VerticalAlignment="Center" ValueChanged="OnSliderChanged" />
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="نمط عرض الشاشة (Viewport Fit)" VerticalAlignment="Center" Margin="0,6" />
+                                <ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbFitMode" Margin="0,6">
+                                    <ComboBoxItem Content="ملاءمة كاملة (Fit - بدون قص)" Tag="Fit" />
+                                    <ComboBoxItem Content="ملء الشاشة بالكامل (Fill)" Tag="Fill" />
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <CheckBox x:Name="ChkTurnScreenOff" Content="إطفاء شاشة الموبايل أثناء اللعب لتقليل الحرارة وتوفير البطارية" Margin="0,4" />
+                                <CheckBox x:Name="ChkStayAwake" Content="إبقاء الجهاز مستيقظاً تلقائياً (Stay Awake)" Margin="0,4" />
+                                <CheckBox x:Name="ChkShowTouches" Content="إظهار نقاط اللمس على الموبايل (Debug Touches)" Margin="0,4" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: Mouse & Controls -->
+            <TabItem x:Name="TabMouseItem" Header="الماوس والتحكم">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8,14">
+                    <StackPanel>
+                        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="220" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0" Margin="0,6">
+                                    <Run Text="حساسية الماوس الأفقية (X): " />
+                                    <Run x:Name="TxtSensX" Text="1.0" Foreground="#00E5FF" FontWeight="Bold" />
+                                </TextBlock>
+                                <Slider Grid.Row="0" Grid.Column="1" x:Name="SldSensX" Minimum="0.2" Maximum="3.5" SmallChange="0.05" ValueChanged="OnSliderChanged" />
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Margin="0,6">
+                                    <Run Text="حساسية الماوس الرأسية (Y): " />
+                                    <Run x:Name="TxtSensY" Text="1.0" Foreground="#00E5FF" FontWeight="Bold" />
+                                </TextBlock>
+                                <Slider Grid.Row="1" Grid.Column="1" x:Name="SldSensY" Minimum="0.2" Maximum="3.5" SmallChange="0.05" ValueChanged="OnSliderChanged" />
+
+                                <TextBlock Grid.Row="2" Grid.Column="0" Margin="0,6">
+                                    <Run Text="مضاعف السكوب (ADS Multiplier): " />
+                                    <Run x:Name="TxtAds" Text="0.65" Foreground="#00E5FF" FontWeight="Bold" />
+                                </TextBlock>
+                                <Slider Grid.Row="2" Grid.Column="1" x:Name="SldAds" Minimum="0.2" Maximum="1.5" SmallChange="0.05" ValueChanged="OnSliderChanged" />
+
+                                <TextBlock Grid.Row="3" Grid.Column="0" Text="زر قفل/تحرير الماوس (Aim Lock Key)" VerticalAlignment="Center" Margin="0,6" />
+                                <ComboBox Grid.Row="3" Grid.Column="1" x:Name="CmbAimKey" Margin="0,6">
+                                    <ComboBoxItem Content="LeftCtrl (الأفضل مع كليك يمين للسكوب)" Tag="LeftCtrl" />
+                                    <ComboBoxItem Content="~ / ذ (Oem3)" Tag="Oem3" />
+                                    <ComboBoxItem Content="زر الماوس الأوسط (Middle)" Tag="MouseMiddle" />
+                                    <ComboBoxItem Content="كليك يمين (MouseRight)" Tag="MouseRight" />
+                                </ComboBox>
+
+                                <CheckBox Grid.Row="4" Grid.ColumnSpan="2" x:Name="ChkInvertY" Content="عكس المحور الرأسي للماوس (Invert Y)" Margin="0,8,0,0" />
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <CheckBox x:Name="ChkShowCrosshair" Content="إظهار علامة التصويب في منتصف الشاشة عند قفل الماوس" Margin="0,4" />
+                                <CheckBox x:Name="ChkShowHud" Content="إظهار أزرار الخريطة على الشاشة (F8 للتبديل السريع)" Margin="0,4" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: Audio & PC Mic -->
+            <TabItem x:Name="TabAudioItem" Header="الصوت ومايك الكمبيوتر">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="8,14">
+                    <StackPanel>
+                        <Border Style="{StaticResource CardBorder}" Margin="0,0,0,12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="220" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <CheckBox Grid.Row="0" Grid.ColumnSpan="2" x:Name="ChkGameAudio" Content="تشغيل صوت اللعبة على سماعة الكمبيوتر (WASAPI Low-Latency)" Margin="0,4" />
+
+                                <TextBlock Grid.Row="1" Grid.Column="0" Margin="0,8">
+                                    <Run Text="مستوى صوت اللعبة: " />
+                                    <Run x:Name="TxtGameVol" Text="100%" Foreground="#00E5FF" FontWeight="Bold" />
+                                </TextBlock>
+                                <Slider Grid.Row="1" Grid.Column="1" x:Name="SldGameVol" Minimum="0" Maximum="1.5" SmallChange="0.05" VerticalAlignment="Center" ValueChanged="OnSliderChanged" />
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorder}">
+                            <StackPanel>
+                                <CheckBox x:Name="ChkMicEnabled" Content="تفعيل ميكروفون الكمبيوتر داخل اللعبة (WASAPI → Android AudioPolicy)" FontWeight="Bold" Foreground="#00E676" Margin="0,0,0,10" />
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="260" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="ميكروفون الكمبيوتر (Input Device)" VerticalAlignment="Center" Margin="0,5" />
+                                    <ComboBox Grid.Row="0" Grid.Column="1" x:Name="CmbMicDevices" Margin="0,5" DisplayMemberPath="Name" />
+
+                                    <TextBlock Grid.Row="1" Grid.Column="0" Text="معدل العينة (Sample Rate)" VerticalAlignment="Center" Margin="0,5" />
+                                    <ComboBox Grid.Row="1" Grid.Column="1" x:Name="CmbMicRate" Margin="0,5">
+                                        <ComboBoxItem Content="16000 Hz (موصى به لـ PUBG / الألعاب)" Tag="16000" />
+                                        <ComboBoxItem Content="48000 Hz (جودة عالية)" Tag="48000" />
+                                    </ComboBox>
+
+                                    <TextBlock Grid.Row="2" Grid.Column="0" Margin="0,6">
+                                        <Run Text="تضخيم صوت المايك (Mic Gain): " />
+                                        <Run x:Name="TxtMicGain" Text="1.6x" Foreground="#00E5FF" FontWeight="Bold" />
+                                    </TextBlock>
+                                    <Slider Grid.Row="2" Grid.Column="1" x:Name="SldMicGain" Minimum="0.5" Maximum="4.0" SmallChange="0.1" ValueChanged="OnSliderChanged" />
+
+                                    <TextBlock Grid.Row="3" Grid.Column="0" Margin="0,6">
+                                        <Run Text="عزل الضوضاء (Noise Gate dB): " />
+                                        <Run x:Name="TxtNoiseGate" Text="-48 dB" Foreground="#00E5FF" FontWeight="Bold" />
+                                    </TextBlock>
+                                    <Slider Grid.Row="3" Grid.Column="1" x:Name="SldNoiseGate" Minimum="-65" Maximum="-20" SmallChange="1" ValueChanged="OnSliderChanged" />
+
+                                    <CheckBox Grid.Row="4" Grid.ColumnSpan="2" x:Name="ChkPtt" Content="الضغط للتحدث (Push-to-Talk بمفتاح V)" Margin="0,6" />
+
+                                    <TextBlock Grid.Row="5" Grid.Column="0" Text="مخرج إضافي اختياري (Bluetooth/AUX Fallback)" VerticalAlignment="Center" Margin="0,5" />
+                                    <ComboBox Grid.Row="5" Grid.Column="1" x:Name="CmbPassthrough" Margin="0,5" DisplayMemberPath="Name" />
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                                    <Button x:Name="BtnTestMic" Content="اختبار مايك الأندرويد الآن (Android Self-Test)" Style="{StaticResource HudPillButton}" Click="OnTestMicClick" />
+                                    <TextBlock x:Name="TxtMicTestResult" VerticalAlignment="Center" Margin="12,0,0,0" Foreground="#94A3B8" FontSize="11.5" TextWrapping="Wrap" MaxWidth="360" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 4: General -->
+            <TabItem x:Name="TabGeneralItem" Header="عام واللغة">
+                <StackPanel Margin="8,14">
+                    <Border Style="{StaticResource CardBorder}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="220" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="لغة الواجهة / UI Language" VerticalAlignment="Center" />
+                            <ComboBox Grid.Column="1" x:Name="CmbLanguage">
+                                <ComboBoxItem Content="العربية (RTL)" Tag="ar" />
+                                <ComboBoxItem Content="English (LTR)" Tag="en" />
+                            </ComboBox>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </TabItem>
+        </TabControl>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button x:Name="BtnCancel" Content="إلغاء" Style="{StaticResource HudPillButton}" Padding="16,8" Margin="0,0,10,0" Click="OnCancelClick" />
+            <Button x:Name="BtnSave" Content="حفظ وتطبيق" Style="{StaticResource PrimaryCtaButton}" Click="OnSaveClick" />
+        </StackPanel>
+    </Grid>
+</Window>

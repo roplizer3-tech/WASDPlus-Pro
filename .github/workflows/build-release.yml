@@ -1,0 +1,83 @@
+name: Build & Release WASD+ Pro Native
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Build Android Mic Server v2 (DEX)
+        shell: pwsh
+        run: ./scripts/build-mic-server.ps1
+
+      - name: Download FFmpeg 7.1.1 Shared & ADB Platform Tools
+        shell: pwsh
+        run: ./scripts/setup-native-deps.ps1
+
+      - name: Restore & Run Unit Tests
+        shell: pwsh
+        run: |
+          dotnet restore WASDPlusPro.sln
+          dotnet test WASDPlusPro.sln -c Release --verbosity normal
+
+      - name: Publish Self-Contained x64 Application
+        shell: pwsh
+        run: |
+          dotnet publish src/WASDPlus.App/WASDPlus.App.csproj -c Release -r win-x64 --self-contained true -p:PublishReadyToRun=true -o publish
+          New-Item -ItemType Directory -Force -Path publish\resources, publish\ffmpeg, publish\tools, dist-release | Out-Null
+          Copy-Item resources\scrcpy-server publish\resources\scrcpy-server -Force
+          Copy-Item resources\wasd-mic-server.jar publish\resources\wasd-mic-server.jar -Force
+          Copy-Item native-deps\ffmpeg\*.dll publish\ffmpeg\ -Force
+          Copy-Item native-deps\adb\* publish\tools\ -Force
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path publish\* -DestinationPath dist-release\WASDPlusPro-win-x64-portable.zip -Force
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "iscc" }
+          & $iscc installer\WASDPlusPro.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: List Release Outputs
+        shell: pwsh
+        run: Get-ChildItem dist-release | Select-Object Name, Length
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WASDPlusPro-win-x64
+          path: dist-release/*
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
