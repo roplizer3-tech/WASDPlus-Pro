@@ -1,19 +1,19 @@
 package com.wasdplus.companion;
 
-import android.Manifest;
+import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
-import android.media.AudioDeviceInfo;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
-import android.os.Process;
+import android.media.AudioManager;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
 import android.util.Base64;
 import android.util.Log;
 
@@ -31,13 +31,25 @@ public final class CompanionReceiver extends BroadcastReceiver {
         final String cmd = intent != null ? intent.getStringExtra("cmd") : null;
         if (cmd == null) return;
 
+        if ("mic_test".equals(cmd)) {
+            Intent act = new Intent(context, MainActivity.class);
+            act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            act.putExtra("cmd", "mic_test_fg");
+            act.putExtra("auto_finish", true);
+            context.startActivity(act);
+            return;
+        }
+
         final PendingResult pending = goAsync();
+        final Intent intentCopy = intent;
         new Thread(() -> {
             try {
                 if ("list_apps".equals(cmd)) {
                     handleListApps(context);
-                } else if ("mic_test".equals(cmd)) {
-                    handleMicTest(context);
+                } else if ("device_status".equals(cmd)) {
+                    handleDeviceStatus(context);
+                } else if ("set_volume".equals(cmd)) {
+                    handleSetVolume(context, intentCopy);
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "Command failed: " + cmd, t);
@@ -89,104 +101,88 @@ public final class CompanionReceiver extends BroadcastReceiver {
         }
         sb.append("\n]");
 
-        File dir = ctx.getExternalFilesDir(null);
-        if (dir != null) {
-            dir.mkdirs();
-            File out = new File(dir, "apps.json");
-            try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
-            }
-        }
+        writeExternalFile(ctx, "apps.json", sb.toString());
         Log.i(TAG, "WASD_COMPANION_APPS_DONE count=" + count);
     }
 
-    private static void handleMicTest(Context ctx) throws Exception {
-        int uid = Process.myUid();
-        boolean permGranted = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    private static void handleDeviceStatus(Context ctx) throws Exception {
+        float tempC = 0.0f;
+        Intent bat = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (bat != null) {
+            tempC = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0f;
+        }
 
-        int rate = 16000;
-        int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 4, 8192);
+        long ramTotalMb = 0;
+        long ramAvailMb = 0;
+        ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am != null) {
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            ramTotalMb = mi.totalMem / (1024L * 1024L);
+            ramAvailMb = mi.availMem / (1024L * 1024L);
+        }
 
-        int rms = 0;
-        int peak = 0;
-        int totalSamples = 0;
-        int devType = -1;
-        String devName = "none";
-        String error = "";
-
-        if (!permGranted) {
-            error = "RECORD_AUDIO permission not granted";
-        } else {
-            AudioRecord rec = null;
-            try {
-                rec = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    rate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize);
-
-                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                    error = "AudioRecord failed to initialize";
-                } else {
-                    rec.startRecording();
-                    short[] chunk = new short[1600];
-                    long maxRms = 0;
-                    for (int i = 0; i < 8; i++) {
-                        int n = rec.read(chunk, 0, chunk.length);
-                        if (n > 0) {
-                            totalSamples += n;
-                            double sumSq = 0;
-                            for (int j = 0; j < n; j++) {
-                                int a = Math.abs((int) chunk[j]);
-                                if (a > peak) peak = a;
-                                sumSq += (double) chunk[j] * chunk[j];
-                            }
-                            long curRms = Math.round(Math.sqrt(sumSq / n));
-                            if (curRms > maxRms) maxRms = curRms;
-                        }
-                    }
-                    rms = (int) maxRms;
-                    AudioDeviceInfo dev = rec.getRoutedDevice();
-                    if (dev != null) {
-                        devType = dev.getType();
-                        devName = String.valueOf(dev.getProductName());
-                    }
-                    rec.stop();
-                }
-            } catch (Throwable t) {
-                error = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-            } finally {
-                if (rec != null) {
-                    try { rec.release(); } catch (Throwable ignored) {}
-                }
+        int wifiRssi = -127;
+        try {
+            WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiInfo wi = wm.getConnectionInfo();
+                if (wi != null) wifiRssi = wi.getRssi();
             }
+        } catch (Throwable ignored) {
+        }
+
+        int mediaVol = 0, mediaMax = 15, voiceVol = 0, voiceMax = 5;
+        AudioManager aud = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (aud != null) {
+            mediaVol = aud.getStreamVolume(AudioManager.STREAM_MUSIC);
+            mediaMax = aud.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            voiceVol = aud.getStreamVolume(AudioManager.STREAM_VOICE_CALL);
+            voiceMax = aud.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
         }
 
         String json = "{"
-            + "\"uid\":" + uid + ","
-            + "\"permissionGranted\":" + permGranted + ","
-            + "\"rms\":" + rms + ","
-            + "\"peak\":" + peak + ","
-            + "\"samples\":" + totalSamples + ","
-            + "\"devType\":" + devType + ","
-            + "\"devName\":\"" + escapeJson(devName) + "\","
-            + "\"error\":\"" + escapeJson(error) + "\""
+            + "\"batteryTempC\":" + tempC + ","
+            + "\"ramUsedMb\":" + Math.max(0, ramTotalMb - ramAvailMb) + ","
+            + "\"ramTotalMb\":" + ramTotalMb + ","
+            + "\"wifiRssi\":" + wifiRssi + ","
+            + "\"mediaVol\":" + mediaVol + ","
+            + "\"mediaMaxVol\":" + mediaMax + ","
+            + "\"voiceVol\":" + voiceVol + ","
+            + "\"voiceMaxVol\":" + voiceMax
             + "}";
+        writeExternalFile(ctx, "status.json", json);
+    }
 
+    private static void handleSetVolume(Context ctx, Intent intent) {
+        AudioManager aud = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        if (aud == null || intent == null) return;
+        int mediaPct = intent.getIntExtra("media_pct", -1);
+        if (mediaPct >= 0) {
+            int max = aud.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int target = Math.round((Math.min(100, mediaPct) / 100.0f) * max);
+            aud.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+        }
+        int voicePct = intent.getIntExtra("voice_pct", -1);
+        if (voicePct >= 0) {
+            int max = aud.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL);
+            int target = Math.round((Math.min(100, voicePct) / 100.0f) * max);
+            aud.setStreamVolume(AudioManager.STREAM_VOICE_CALL, target, 0);
+        }
+    }
+
+    private static void writeExternalFile(Context ctx, String name, String content) throws Exception {
         File dir = ctx.getExternalFilesDir(null);
         if (dir != null) {
             dir.mkdirs();
-            File out = new File(dir, "mic_test.json");
+            File out = new File(dir, name);
             try (FileOutputStream fos = new FileOutputStream(out)) {
-                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
             }
         }
-        Log.i(TAG, "WASD_COMPANION_MIC_TEST uid=" + uid + " rms=" + rms + " peak=" + peak + " devType=" + devType + " devName=" + devName + " err=" + error);
     }
 
-    private static String escapeJson(String s) {
+    static String escapeJson(String s) {
         if (s == null) return "";
         StringBuilder out = new StringBuilder(s.length());
         for (int i = 0; i < s.length(); i++) {

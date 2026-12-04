@@ -29,7 +29,7 @@ export function SettingsPage() {
   const [draft, setDraft] = useState(prefs);
   const [tab, setTab] = useState<SettingsSection>('video');
   const [capDevs, setCapDevs] = useState<AudioDeviceInfo[]>([]);
-  const [outDevs, setOutDevs] = useState<AudioDeviceInfo[]>([]);
+  const [pcMicOut, setPcMicOut] = useState('');
   const [shellTestOut, setShellTestOut] = useState('');
   const [companionTestOut, setCompanionTestOut] = useState('');
 
@@ -42,12 +42,21 @@ export function SettingsPage() {
 
   useEffect(() => {
     invoke<[AudioDeviceInfo[], AudioDeviceInfo[]]>('list_audio_devices')
-      .then(([caps, outs]) => {
+      .then(([caps]) => {
         setCapDevs(caps);
-        setOutDevs(outs);
       })
       .catch(() => {});
   }, []);
+
+  const runPcMicTest = async () => {
+    setPcMicOut('Listening to PC Mic (~1s)... Speak now!');
+    try {
+      const res = await invoke<string>('test_pc_mic', { inputDeviceIndex: draft.mic.inputDeviceIndex });
+      setPcMicOut(res);
+    } catch (e) {
+      setPcMicOut(String(e));
+    }
+  };
 
   const applyAndSave = async () => {
     await savePreferences(draft);
@@ -428,8 +437,8 @@ export function SettingsPage() {
                       onChange={(e) => setDraft({ ...draft, mic: { ...draft.mic, sampleRate: Number(e.target.value) } })}
                       className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/15"
                     >
-                      <option value={16000}>16000 Hz (موصى به لـ PUBG)</option>
-                      <option value={48000}>48000 Hz (جودة ستوديو)</option>
+                      <option value={48000}>48000 Hz (موصى به — USB / Android 15)</option>
+                      <option value={16000}>16000 Hz (توافق قديم)</option>
                     </select>
                   </label>
                   <label className="space-y-1">
@@ -445,23 +454,27 @@ export function SettingsPage() {
                     />
                   </label>
                   <label className="space-y-1">
-                    <span>مخرج احتياطي Bluetooth/AUX</span>
-                    <select
-                      value={draft.mic.passthroughOutputIndex}
-                      onChange={(e) => setDraft({ ...draft, mic: { ...draft.mic, passthroughOutputIndex: Number(e.target.value) } })}
-                      className="w-full px-3 py-2 rounded-lg bg-black/50 border border-white/15"
-                    >
-                      {outDevs.map((d) => (
-                        <option key={d.index} value={d.index} className="bg-slate-900">
-                          {d.name}
-                        </option>
-                      ))}
-                    </select>
+                    <span>بوابة الضوضاء (Noise Gate): {draft.mic.noiseGateDb} dB</span>
+                    <input
+                      type="range"
+                      min={-70}
+                      max={-25}
+                      step={1}
+                      value={draft.mic.noiseGateDb}
+                      onChange={(e) => setDraft({ ...draft, mic: { ...draft.mic, noiseGateDb: Number(e.target.value) } })}
+                      className="w-full"
+                    />
                   </label>
                 </div>
 
                 <div className="pt-2 space-y-2 border-t border-white/10">
                   <div className="flex flex-wrap gap-2">
+                    <button
+                      onClick={runPcMicTest}
+                      className="px-3.5 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/30 text-cyan-200 font-semibold cursor-pointer"
+                    >
+                      اختبار مايك الكمبيوتر (PC Mic Level)
+                    </button>
                     <button
                       onClick={runShellMicTest}
                       className="px-3.5 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/15 font-semibold cursor-pointer"
@@ -476,6 +489,7 @@ export function SettingsPage() {
                       {t.testMicCompanion}
                     </button>
                   </div>
+                  {pcMicOut && <div className="font-mono text-[11px] text-amber-300">{pcMicOut}</div>}
                   {shellTestOut && <div className="font-mono text-[11px] text-cyan-300">{shellTestOut}</div>}
                   {companionTestOut && <div className="font-mono text-[11px] text-emerald-300">{companionTestOut}</div>}
                 </div>
@@ -509,6 +523,14 @@ export function SettingsPage() {
                   onChange={(e) => setDraft({ ...draft, stream: { ...draft.stream, stayAwake: e.target.checked } })}
                 />
                 إبقاء الهاتف مستيقظاً أثناء الاتصال
+              </label>
+              <label className="flex items-center gap-2 text-emerald-300 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={draft.autoInstallCompanion}
+                  onChange={(e) => setDraft({ ...draft, autoInstallCompanion: e.target.checked })}
+                />
+                تثبيت وتحديث WASD+ Companion v2 تلقائياً فور توصيل الهاتف
               </label>
             </div>
           )}

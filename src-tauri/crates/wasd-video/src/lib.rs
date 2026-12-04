@@ -252,6 +252,19 @@ impl NativeVideoSurface {
             let pstyle = GetWindowLongPtrW(parent, GWL_STYLE);
             SetWindowLongPtrW(parent, GWL_STYLE, pstyle | (WS_CLIPCHILDREN.0 as isize));
 
+            unsafe extern "system" fn clip_sibling_cb(
+                child: HWND,
+                lparam: LPARAM,
+            ) -> windows::Win32::Foundation::BOOL {
+                let parent = HWND(lparam.0 as *mut c_void);
+                if GetParent(child) == Ok(parent) {
+                    let style = GetWindowLongPtrW(child, GWL_STYLE);
+                    SetWindowLongPtrW(child, GWL_STYLE, style | (WS_CLIPSIBLINGS.0 as isize));
+                }
+                windows::Win32::Foundation::BOOL(1)
+            }
+            let _ = EnumChildWindows(parent, Some(clip_sibling_cb), LPARAM(parent.0 as isize));
+
             let hwnd_child = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("WASDPlusVideoHostClass"),

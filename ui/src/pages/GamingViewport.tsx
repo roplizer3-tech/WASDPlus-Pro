@@ -15,8 +15,10 @@ import {
   Mic,
   MicOff,
   MonitorOff,
+  Moon,
   Power,
   RotateCw,
+  Sliders,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -47,6 +49,35 @@ export function GamingViewport() {
   const t = getStrings(prefs.language);
   const slotRef = useRef<HTMLDivElement>(null);
   const [quickText, setQuickText] = useState('');
+  const [quickPanel, setQuickPanel] = useState(false);
+  const [dimPhone, setDimPhone] = useState(false);
+  const [dndGaming, setDndGaming] = useState(false);
+
+  // Auto-switch keymap profile based on active foreground game on Android
+  useEffect(() => {
+    if (!sessionActive || sessionMode !== 'gaming' || !selectedSerial) return;
+    const matchProfile = (pkg: string): string | null => {
+      const p = pkg.toLowerCase();
+      if (p.includes('tencent.ig') || p.includes('pubg') || p.includes('rekoo.pubgm')) return 'pubg';
+      if (p.includes('callofduty')) return 'codm';
+      if (p.includes('dts.freefire')) return 'freefire';
+      if (p.includes('mobile.legends') || p.includes('genshin')) return 'moba';
+      return null;
+    };
+    const id = setInterval(async () => {
+      try {
+        const pkg = await invoke<string | null>('get_foreground_package', { serial: selectedSerial });
+        if (!pkg) return;
+        const target = matchProfile(pkg);
+        const st = useAppStore.getState();
+        if (target && target !== st.prefs.selectedProfileId && st.profiles.some((pr) => pr.id === target)) {
+          await st.savePreferences({ ...st.prefs, selectedProfileId: target });
+          st.showToast(`Auto Profile → ${target.toUpperCase()}`);
+        }
+      } catch {}
+    }, 4500);
+    return () => clearInterval(id);
+  }, [sessionActive, sessionMode, selectedSerial]);
 
   // Sync Native Direct3D11 Child HWND + Overlay Window pixel-perfectly to slot bounds & window movement
   useEffect(() => {
@@ -230,7 +261,7 @@ export function GamingViewport() {
             {videoTelemetry.decoderMode}
           </div>
 
-          {/* Live Dual Mic Waveform Pill (PC -> Phone) */}
+          {/* Live Dual USB Mic Waveform Pill (PC -> Phone) */}
           <div className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 flex items-center gap-2">
             <button onClick={toggleMicMute} className="cursor-pointer" title="Toggle Mic Mute">
               {prefs.mic.muted ? (
@@ -252,10 +283,29 @@ export function GamingViewport() {
                 style={{ width: `${Math.min(100, Math.round((micTelemetry.androidRxRms / 8000) * 100))}%` }}
               />
             </div>
+            <span className="hidden xl:inline text-[10px] font-mono text-slate-400">
+              {prefs.mic.muted
+                ? 'Muted'
+                : micTelemetry.serverRunning
+                ? micTelemetry.androidSocketConnected
+                  ? 'USB Live ✓'
+                  : 'Waiting'
+                : micTelemetry.statusMessage.slice(0, 18)}
+            </span>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setQuickPanel(!quickPanel)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1.5 cursor-pointer ${
+              quickPanel ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200' : 'bg-white/5 hover:bg-white/10 border-white/10'
+            }`}
+            title="Quick Audio & Aim Controls"
+          >
+            <Sliders className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="hidden xl:inline">ضبط سريع</span>
+          </button>
           {sessionMode === 'gaming' && (
             <>
               <button
@@ -340,6 +390,91 @@ export function GamingViewport() {
                 {sessionStarting ? 'جارٍ الاتصال بالهاتف وتجهيز البث...' : 'بانتظار أول إطار فيديو من الهاتف...'}
               </div>
               <div className="text-xs text-slate-500">Connecting to phone stream • Direct3D11</div>
+            </div>
+          )}
+
+          {/* In-Game Quick Control Deck Popover */}
+          {quickPanel && (
+            <div className="absolute top-3 end-3 z-40 w-72 esports-card p-4 space-y-3 text-xs shadow-2xl border border-cyan-400/40 bg-slate-950/95">
+              <div className="font-bold text-cyan-300 flex items-center justify-between">
+                <span>لوحة الضبط السريع أثناء اللعب</span>
+                <button onClick={() => setQuickPanel(false)} className="text-slate-400 hover:text-white cursor-pointer">✕</button>
+              </div>
+              <label className="block space-y-1">
+                <span>صوت اللعبة: {Math.round(prefs.audio.gameVolume * 100)}%</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={prefs.audio.gameVolume}
+                  onChange={(e) => savePreferences({ ...prefs, audio: { ...prefs.audio, gameVolume: Number(e.target.value) } })}
+                  className="w-full"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span>تضخيم المايك (USB): {prefs.mic.gain.toFixed(1)}x</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={4.0}
+                  step={0.1}
+                  value={prefs.mic.gain}
+                  onChange={(e) => savePreferences({ ...prefs, mic: { ...prefs.mic, gain: Number(e.target.value) } })}
+                  className="w-full"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span>حساسية الماوس X/Y: {prefs.mouse.sensitivityX.toFixed(2)}</span>
+                <input
+                  type="range"
+                  min={0.2}
+                  max={3.5}
+                  step={0.05}
+                  value={prefs.mouse.sensitivityX}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    savePreferences({ ...prefs, mouse: { ...prefs.mouse, sensitivityX: v, sensitivityY: v } });
+                  }}
+                  className="w-full"
+                />
+              </label>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  onClick={() => savePreferences({ ...prefs, mic: { ...prefs.mic, aiDenoise: !prefs.mic.aiDenoise } })}
+                  className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                    prefs.mic.aiDenoise ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300' : 'bg-white/5 border-white/10'
+                  }`}
+                >
+                  RNNoise {prefs.mic.aiDenoise ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  onClick={async () => {
+                    if (!selectedSerial) return;
+                    const next = !dimPhone;
+                    setDimPhone(next);
+                    await invoke('set_phone_dim_mode', { serial: selectedSerial, dim: next }).catch(() => {});
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border inline-flex items-center gap-1 cursor-pointer ${
+                    dimPhone ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200' : 'bg-white/5 border-white/10'
+                  }`}
+                >
+                  <Moon className="w-3 h-3" /> تعتيم الهاتف 1%
+                </button>
+                <button
+                  onClick={async () => {
+                    if (!selectedSerial) return;
+                    const next = !dndGaming;
+                    setDndGaming(next);
+                    await invoke('set_phone_dnd', { serial: selectedSerial, enabled: next }).catch(() => {});
+                  }}
+                  className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                    dndGaming ? 'bg-amber-500/20 border-amber-400 text-amber-200' : 'bg-white/5 border-white/10'
+                  }`}
+                >
+                  DND الألعاب
+                </button>
+              </div>
             </div>
           )}
         </div>

@@ -87,13 +87,15 @@ if (Test-Path $zipalign) {
     Copy-Item $unsignedApk $alignedApk -Force
 }
 
-$keystore = Join-Path $buildDir 'debug.keystore'
-$prevErr = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-& $keytool -genkeypair -keystore $keystore -storepass android -alias wasddebug -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=WASDPlus,O=WASDPlus,C=EG" 2>$null
-$ktExit = $LASTEXITCODE
-$ErrorActionPreference = $prevErr
-if ($ktExit -ne 0) { throw "keytool failed ($ktExit)" }
+$keystore = Join-Path $appRoot 'wasdplus-debug.keystore'
+if (-not (Test-Path $keystore)) {
+    $prevErr = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $keytool -genkeypair -keystore $keystore -storepass android -alias wasddebug -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=WASDPlus,O=WASDPlus,C=EG" 2>$null
+    $ktExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevErr
+    if ($ktExit -ne 0) { throw "keytool failed ($ktExit)" }
+}
 
 & $java -jar $apksignerJar sign --ks $keystore --ks-pass pass:android --ks-key-alias wasddebug --key-pass pass:android --out $outApk $alignedApk
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed ($LASTEXITCODE)" }

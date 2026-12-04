@@ -62,6 +62,8 @@ pub struct CompanionMicTestResult {
     pub samples: i32,
     pub dev_type: i32,
     pub dev_name: String,
+    #[serde(default)]
+    pub silenced: bool,
     pub error: String,
 }
 
@@ -314,18 +316,95 @@ impl AdbClient {
 
     pub async fn install_apk(&self, serial: &str, apk_path: &Path) -> Result<String> {
         let p = apk_path.to_string_lossy();
-        let (code, out, err) = self.run(&["-s", serial, "install", "-r", "-g", &p]).await?;
+        let (mut code, mut out, mut err) = self.run(&["-s", serial, "install", "-r", "-g", &p]).await?;
+        let is_companion = apk_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("wasd-companion"));
+
+        if code != 0 && is_companion && format!("{out} {err}").contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") {
+            let _ = self.run(&["-s", serial, "uninstall", "com.wasdplus.companion"]).await;
+            (code, out, err) = self.run(&["-s", serial, "install", "-r", "-g", &p]).await?;
+        }
+
         if code != 0 {
             anyhow::bail!("APK install failed: {err} {out}");
+        }
+
+        if is_companion {
+            let _ = self
+                .run(&["-s", serial, "shell", "pm grant com.wasdplus.companion android.permission.RECORD_AUDIO"])
+                .await;
         }
         Ok(out.trim().to_string())
     }
 
     pub async fn ensure_companion_installed(&self, serial: &str, apk_path: &Path) -> Result<()> {
-        let (_, out, _) = self.run(&["-s", serial, "shell", "pm", "path", "com.wasdplus.companion"]).await?;
-        if !out.contains("package:") && apk_path.exists() {
-            self.install_apk(serial, apk_path).await?;
+        let _ = self.ensure_companion_version(serial, apk_path, 5).await?;
+        Ok(())
+    }
+
+    pub async fn ensure_companion_version(&self, serial: &str, apk_path: &Path, min_version_code: i32) -> Result<bool> {
+        if !apk_path.exists() {
+            return Ok(false);
         }
+        let (_, pkg_out, _) = self
+            .run(&["-s", serial, "shell", "dumpsys package com.wasdplus.companion | grep versionCode"])
+            .await
+            .unwrap_or_default();
+        let ver_re = Regex::new(r"versionCode=(\d+)").unwrap();
+        let installed_ver = ver_re
+            .captures(&pkg_out)
+            .and_then(|c| c[1].parse::<i32>().ok())
+            .unwrap_or(0);
+
+        if installed_ver >= min_version_code {
+            let _ = self
+                .run(&["-s", serial, "shell", "pm grant com.wasdplus.companion android.permission.RECORD_AUDIO"])
+                .await;
+            return Ok(false);
+        }
+
+        self.install_apk(serial, apk_path).await?;
+        Ok(true)
+    }
+
+    pub async fn get_foreground_package(&self, serial: &str) -> Result<Option<String>> {
+        let (_, out, _) = self
+            .run(&["-s", serial, "shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"])
+            .await?;
+        let pkg_re = Regex::new(r"([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/").unwrap();
+        for line in out.lines().rev() {
+            if let Some(cap) = pkg_re.captures(line) {
+                let pkg = cap[1].to_string();
+                if pkg != "com.android.systemui" && pkg != "com.wasdplus.companion" {
+                    return Ok(Some(pkg));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn set_phone_brightness_dim(&self, serial: &str, dim: bool) -> Result<()> {
+        if dim {
+            let _ = self
+                .run(&["-s", serial, "shell", "settings put system screen_brightness_mode 0"])
+                .await;
+            let _ = self
+                .run(&["-s", serial, "shell", "settings put system screen_brightness 1"])
+                .await;
+        } else {
+            let _ = self
+                .run(&["-s", serial, "shell", "settings put system screen_brightness 140"])
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn set_phone_dnd(&self, serial: &str, enabled: bool) -> Result<()> {
+        let val = if enabled { "priority" } else { "off" };
+        let cmd = format!("cmd notification set_dnd {val}");
+        let _ = self.run(&["-s", serial, "shell", &cmd]).await;
         Ok(())
     }
 
@@ -387,7 +466,7 @@ impl AdbClient {
             "-s",
             serial,
             "shell",
-            "am broadcast -n com.wasdplus.companion/.CompanionReceiver -a com.wasdplus.companion.ACTION_CMD --es cmd mic_test",
+            "am start -n com.wasdplus.companion/.MainActivity --es cmd mic_test_fg --ez auto_finish true",
         ])
         .await?;
 

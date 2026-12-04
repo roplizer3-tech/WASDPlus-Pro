@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 use wasd_adb::{AdbClient, AndroidAppEntry, AndroidFileEntry, CompanionMicTestResult, DeviceInfo};
 use wasd_audio::{
-    list_capture_devices, list_render_devices, AudioDeviceInfo, AudioSettings, GameAudioPlayer, MicSettings,
-    MicTelemetry, PcMicBridge,
+    list_capture_devices, list_render_devices, probe_pc_mic_level, AudioDeviceInfo, AudioSettings,
+    GameAudioPlayer, MicSettings, MicTelemetry, PcMicBridge,
 };
 use wasd_input::{default_profiles, KeymapEngine, KeymapProfile, MouseSettings};
 use wasd_recorder::Mp4Recorder;
@@ -104,7 +104,7 @@ impl Default for AppPreferences {
             selected_profile_id: "pubg".into(),
             show_hud_overlay: true,
             overlay_opacity: 0.82,
-            auto_install_companion: false,
+            auto_install_companion: true,
             stream: StreamSettings::default(),
             mouse: MouseSettings::default(),
             audio: AudioSettings::default(),
@@ -647,20 +647,39 @@ async fn start_session(
     if prefs.mic.enabled && mode != "camera_back" && mode != "camera_front" {
         let mic_jar = state.resource_path("wasd-mic-server.jar");
         let app_mic = app.clone();
-        if let Ok(mb) = PcMicBridge::start(state.adb.clone(), mic_jar, serial, prefs.mic.clone(), move |mt: MicTelemetry| {
+        match PcMicBridge::start(state.adb.clone(), mic_jar, serial.clone(), prefs.mic.clone(), move |mt: MicTelemetry| {
             let _ = app_mic.emit("mic-telemetry", mt);
         })
         .await
         {
-            *state.mic_bridge.lock() = Some(Arc::new(mb));
+            Ok(mb) => {
+                *state.mic_bridge.lock() = Some(Arc::new(mb));
+            }
+            Err(e) => {
+                let msg = format!("MicBridge error: {e}");
+                let _ = app.emit("session-log", &msg);
+                let _ = app.emit(
+                    "mic-telemetry",
+                    MicTelemetry {
+                        server_running: false,
+                        status_message: msg,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
 
     state.session_running.store(true, Ordering::SeqCst);
 
     if let Some(hud) = app.get_webview_window("hud-overlay") {
+        let _ = hud.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
         let _ = hud.set_ignore_cursor_events(true);
         if mode == "gaming" {
+            if let Ok(inner_pos) = main_win.inner_position() {
+                let _ = hud.set_position(PhysicalPosition::new(inner_pos.x + bx, inner_pos.y + by));
+                let _ = hud.set_size(PhysicalSize::new(bw_init as u32, bh_init as u32));
+            }
             let _ = hud.show();
         } else {
             let _ = hud.hide();
@@ -961,12 +980,96 @@ async fn run_companion_mic_test(state: State<'_, Arc<AppState>>, serial: String)
     })
 }
 
+#[tauri::command]
+async fn ensure_companion(state: State<'_, Arc<AppState>>, serial: String) -> Result<String, String> {
+    let apk = state.resource_path("wasd-companion.apk");
+    match state.adb.ensure_companion_version(&serial, &apk, 5).await {
+        Ok(true) => Ok("installed".into()),
+        Ok(false) => Ok("ready".into()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("INSTALL_FAILED_USER_RESTRICTED") {
+                Err("INSTALL_FAILED_USER_RESTRICTED".into())
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_foreground_package(state: State<'_, Arc<AppState>>, serial: String) -> Result<Option<String>, String> {
+    state.adb.get_foreground_package(&serial).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_phone_dim_mode(state: State<'_, Arc<AppState>>, serial: String, dim: bool) -> Result<(), String> {
+    state
+        .adb
+        .set_phone_brightness_dim(&serial, dim)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_phone_dnd(state: State<'_, Arc<AppState>>, serial: String, enabled: bool) -> Result<(), String> {
+    state
+        .adb
+        .set_phone_dnd(&serial, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_pc_mic(input_device_index: i32) -> Result<String, String> {
+    let (rms, peak, desc) = tokio::task::spawn_blocking(move || probe_pc_mic_level(input_device_index, 900))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{desc} | RMS={:.1}% | Peak={:.1}%",
+        (rms * 100.0).min(100.0),
+        (peak * 100.0).min(100.0)
+    ))
+}
+
+#[tauri::command]
+fn reset_profile_to_default(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    profile_id: String,
+) -> Result<Vec<KeymapProfile>, String> {
+    let defaults = default_profiles();
+    let replacement = defaults.into_iter().find(|p| p.id == profile_id);
+    let updated = {
+        let mut profiles = state.profiles.lock();
+        if let Some(def_p) = replacement.clone() {
+            if let Some(slot) = profiles.iter_mut().find(|p| p.id == profile_id) {
+                *slot = def_p;
+            } else {
+                profiles.push(def_p);
+            }
+        }
+        let _ = save_json(&state.config_dir.join("profiles.json"), &*profiles);
+        profiles.clone()
+    };
+    if let Some(active) = replacement {
+        if let Some(km) = state.keymap.lock().as_ref() {
+            km.update_profile(active);
+        }
+    }
+    state.emit_overlay_state(&app);
+    Ok(updated)
+}
+
 pub fn run() {
     let state = Arc::new(AppState::new());
     tauri::Builder::default()
         .manage(state)
         .setup(|app| {
             if let (Some(main), Some(hud)) = (app.get_webview_window("main"), app.get_webview_window("hud-overlay")) {
+                let _ = hud.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
+                let _ = hud.set_ignore_cursor_events(true);
                 if let (Ok(mh), Ok(hh)) = (main.hwnd(), hud.hwnd()) {
                     unsafe {
                         SetWindowLongPtrW(HWND(hh.0 as *mut _), GWLP_HWNDPARENT, mh.0 as isize);
@@ -1043,6 +1146,12 @@ pub fn run() {
             open_recordings_folder,
             run_mic_selftest,
             run_companion_mic_test,
+            ensure_companion,
+            get_foreground_package,
+            set_phone_dim_mode,
+            set_phone_dnd,
+            test_pc_mic,
+            reset_profile_to_default,
         ])
         .run(tauri::generate_context!())
         .expect("error while running WASD+ Pro");

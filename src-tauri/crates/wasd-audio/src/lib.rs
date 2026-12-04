@@ -78,9 +78,9 @@ impl Default for MicSettings {
         Self {
             enabled: true,
             input_device_index: -1,
-            sample_rate: 16000,
-            gain: 1.6,
-            noise_gate_db: -48.0,
+            sample_rate: 48000,
+            gain: 2.0,
+            noise_gate_db: -60.0,
             ai_denoise: true,
             push_to_talk: false,
             push_to_talk_key: "KeyV".into(),
@@ -652,6 +652,172 @@ impl PcMicBridge {
     }
 }
 
+struct MicPipeline {
+    in_rate: u32,
+    in_channels: usize,
+    target_rate: u32,
+    pcm_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    pc_rms_out: Arc<Mutex<f64>>,
+    settings: Arc<Mutex<MicSettings>>,
+    ptt_held: Arc<AtomicBool>,
+    denoise: Box<DenoiseState>,
+    ring_48k: Vec<f32>,
+    gate_hold_frames: u32,
+}
+
+impl MicPipeline {
+    fn push_f32(&mut self, data: &[f32]) {
+        if self.in_channels == 0 || data.is_empty() {
+            return;
+        }
+        let s = self.settings.lock().clone();
+        let ptt = self.ptt_held.load(Ordering::Relaxed);
+        let muted = !s.enabled || s.muted || (s.push_to_talk && !ptt);
+
+        let mono_in: Vec<f32> = data
+            .chunks_exact(self.in_channels)
+            .map(|ch| ch.iter().sum::<f32>() / (self.in_channels as f32))
+            .collect();
+
+        let resampled_48k = resample_linear(&mono_in, self.in_rate, 48000);
+        self.ring_48k.extend(resampled_48k);
+
+        let mut cleaned_48k = Vec::new();
+        let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
+        let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
+        let mut frames_done = 0u32;
+
+        while self.ring_48k.len() >= DenoiseState::FRAME_SIZE {
+            frames_done += 1;
+            for (i, x) in self.ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
+                // Apply gain BEFORE RNNoise so quiet laptop mics are not treated as noise
+                frame_in[i] = (x * s.gain).clamp(-1.0, 1.0) * 32767.0;
+            }
+            if s.ai_denoise {
+                self.denoise.process_frame(&mut frame_out, &frame_in);
+            } else {
+                frame_out = frame_in;
+            }
+            for y in frame_out {
+                cleaned_48k.push((y / 32767.0).clamp(-1.0, 1.0));
+            }
+        }
+
+        if cleaned_48k.is_empty() {
+            return;
+        }
+
+        let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
+        let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
+        *self.pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 3.0).clamp(0.0, 1.0) };
+
+        if rms >= gate_amp {
+            self.gate_hold_frames = 25; // ~250ms hold timer
+        } else {
+            self.gate_hold_frames = self.gate_hold_frames.saturating_sub(frames_done.max(1));
+        }
+
+        let gate_open = !muted && self.gate_hold_frames > 0;
+        let final_mono = if self.target_rate == 48000 {
+            cleaned_48k
+        } else {
+            resample_linear(&cleaned_48k, 48000, self.target_rate)
+        };
+
+        let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
+        for sample in final_mono {
+            let v: i16 = if gate_open {
+                (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+            } else {
+                0
+            };
+            pcm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let _ = self.pcm_tx.try_send(pcm_bytes);
+    }
+}
+
+fn select_input_device(input_idx: i32) -> Result<cpal::Device> {
+    let host = cpal::default_host();
+    if input_idx >= 0 {
+        host.input_devices()?
+            .nth(input_idx as usize)
+            .or_else(|| host.default_input_device())
+    } else {
+        host.default_input_device()
+    }
+    .ok_or_else(|| anyhow::anyhow!("No Windows microphone device available"))
+}
+
+fn build_f32_input_stream<F>(
+    device: &cpal::Device,
+    mut on_samples: F,
+) -> Result<(cpal::Stream, String)>
+where
+    F: FnMut(&[f32]) + Send + 'static,
+{
+    let cfg = device.default_input_config()?;
+    let fmt = cfg.sample_format();
+    let desc = format!(
+        "{} ({}Hz {}ch {:?})",
+        device.name().unwrap_or_else(|_| "Mic".into()),
+        cfg.sample_rate().0,
+        cfg.channels(),
+        fmt
+    );
+    let stream_cfg: cpal::StreamConfig = cfg.into();
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => {
+            device.build_input_stream(&stream_cfg, move |d: &[f32], _| on_samples(d), |_| {}, None)?
+        }
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &stream_cfg,
+            move |d: &[i16], _| {
+                let buf: Vec<f32> = d.iter().map(|&v| v as f32 / 32768.0).collect();
+                on_samples(&buf);
+            },
+            |_| {},
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &stream_cfg,
+            move |d: &[u16], _| {
+                let buf: Vec<f32> = d.iter().map(|&v| (v as f32 - 32768.0) / 32768.0).collect();
+                on_samples(&buf);
+            },
+            |_| {},
+            None,
+        )?,
+        other => anyhow::bail!("Unsupported Windows microphone format: {other:?}"),
+    };
+    Ok((stream, desc))
+}
+
+pub fn probe_pc_mic_level(input_idx: i32, duration_ms: u64) -> Result<(f32, f32, String)> {
+    let device = select_input_device(input_idx)?;
+    let sum_sq = Arc::new(Mutex::new((0.0f64, 0u64, 0.0f32)));
+    let acc = sum_sq.clone();
+    let (stream, desc) = build_f32_input_stream(&device, move |data| {
+        let mut g = acc.lock();
+        for &s in data {
+            g.0 += (s as f64) * (s as f64);
+            g.1 += 1;
+            let a = s.abs();
+            if a > g.2 {
+                g.2 = a;
+            }
+        }
+    })?;
+    stream.play()?;
+    std::thread::sleep(std::time::Duration::from_millis(duration_ms.clamp(250, 2000)));
+    drop(stream);
+
+    let g = sum_sq.lock();
+    let rms = if g.1 > 0 { (g.0 / g.1 as f64).sqrt() as f32 } else { 0.0 };
+    Ok((rms, g.2, desc))
+}
+
 fn start_wasapi_mic_capture(
     init: &MicSettings,
     target_rate: u32,
@@ -667,86 +833,21 @@ fn start_wasapi_mic_capture(
         .name("wasd-wasapi-mic".into())
         .spawn(move || {
             let res = (|| -> Result<cpal::Stream> {
-                let host = cpal::default_host();
-                let device = if input_idx >= 0 {
-                    host.input_devices()?
-                        .nth(input_idx as usize)
-                        .or_else(|| host.default_input_device())
-                } else {
-                    host.default_input_device()
-                }
-                .ok_or_else(|| anyhow::anyhow!("No microphone device available"))?;
-
+                let device = select_input_device(input_idx)?;
                 let cfg = device.default_input_config()?;
-                let in_rate = cfg.sample_rate().0;
-                let in_channels = cfg.channels() as usize;
-
-                let mut denoise = DenoiseState::new();
-                let mut ring_48k: Vec<f32> = Vec::with_capacity(2048);
-
-                let stream = device.build_input_stream(
-                    &cfg.into(),
-                    move |data: &[f32], _| {
-                        let s = settings.lock().clone();
-                        let ptt = ptt_held.load(Ordering::Relaxed);
-                        let muted = !s.enabled || s.muted || (s.push_to_talk && !ptt);
-
-                        let mono_in: Vec<f32> = data
-                            .chunks_exact(in_channels)
-                            .map(|ch| ch.iter().sum::<f32>() / (in_channels as f32))
-                            .collect();
-
-                        let resampled_48k = resample_linear(&mono_in, in_rate, 48000);
-                        ring_48k.extend(resampled_48k);
-
-                        let mut cleaned_48k = Vec::new();
-                        let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
-                        let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
-
-                        while ring_48k.len() >= DenoiseState::FRAME_SIZE {
-                            for (i, x) in ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
-                                frame_in[i] = x * 32767.0;
-                            }
-                            if s.ai_denoise {
-                                denoise.process_frame(&mut frame_out, &frame_in);
-                            } else {
-                                frame_out = frame_in;
-                            }
-                            for y in frame_out {
-                                cleaned_48k.push((y / 32767.0) * s.gain);
-                            }
-                        }
-
-                        if cleaned_48k.is_empty() {
-                            return;
-                        }
-
-                        let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
-                        let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
-                        *pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 2.8).clamp(0.0, 1.0) };
-
-                        let gate_open = !muted && rms >= gate_amp;
-                        let final_mono = if target_rate == 48000 {
-                            cleaned_48k
-                        } else {
-                            resample_linear(&cleaned_48k, 48000, target_rate)
-                        };
-
-                        let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
-                        for sample in final_mono {
-                            let v: i16 = if gate_open {
-                                (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
-                            } else {
-                                0
-                            };
-                            pcm_bytes.extend_from_slice(&v.to_le_bytes());
-                        }
-
-                        let _ = pcm_tx.try_send(pcm_bytes);
-                    },
-                    |_| {},
-                    None,
-                )?;
+                let mut pipe = MicPipeline {
+                    in_rate: cfg.sample_rate().0,
+                    in_channels: cfg.channels() as usize,
+                    target_rate,
+                    pcm_tx,
+                    pc_rms_out,
+                    settings,
+                    ptt_held,
+                    denoise: DenoiseState::new(),
+                    ring_48k: Vec::with_capacity(2048),
+                    gate_hold_frames: 0,
+                };
+                let (stream, _) = build_f32_input_stream(&device, move |d| pipe.push_f32(d))?;
                 stream.play()?;
                 Ok(stream)
             })();
@@ -819,6 +920,14 @@ mod tests {
         assert_eq!(tel.android_rx_bytes, 32640);
         assert_eq!(tel.android_rx_rms, 11327);
         assert_eq!(tel.active_sources_raw, "7@25");
+    }
+
+    #[test]
+    fn mic_defaults_target_48k_and_usb() {
+        let d = MicSettings::default();
+        assert_eq!(d.sample_rate, 48000);
+        assert!(d.noise_gate_db <= -55.0);
+        assert!(d.gain >= 1.5);
     }
 
     #[test]

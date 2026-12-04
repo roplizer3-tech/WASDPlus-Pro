@@ -42,6 +42,9 @@ body,
   user-select: none;
 }
 
+html.overlay-mode,
+html.overlay-mode body,
+html.overlay-mode #root,
 body.overlay-mode,
 body.overlay-mode #root {
   background: transparent !important;

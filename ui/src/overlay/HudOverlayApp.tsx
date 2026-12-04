@@ -79,6 +79,16 @@ export function HudOverlayApp() {
     setSelectedId(id);
   };
 
+  const resetToDefault = async () => {
+    if (!profile) return;
+    try {
+      const updated = await invoke<KeymapProfile[]>('reset_profile_to_default', { profileId: profile.id });
+      const match = updated.find((p) => p.id === profile.id) ?? null;
+      setSync({ ...sync, profile: match });
+      setSelectedId(null);
+    } catch {}
+  };
+
   const saveAndCloseEditor = async () => {
     if (profile) {
       const all = await invoke<KeymapProfile[]>('load_profiles');
@@ -216,21 +226,45 @@ export function HudOverlayApp() {
       {/* Figma-Style Keymap Studio Floating Dock */}
       {sync.editMode && (
         <div className="absolute bottom-4 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-2xl bg-slate-950/95 border border-cyan-400/60 backdrop-blur-xl flex flex-wrap items-center gap-2 shadow-2xl">
-          <button onClick={() => addNode('tap', 'Tap', 'KeyG')} className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+          <button onClick={() => addNode('wasd', 'WASD', 'KeyW')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + WASD
+          </button>
+          <button onClick={() => addNode('aim', 'Aim', 'ControlLeft')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 cursor-pointer">
+            + Aim
+          </button>
+          <button onClick={() => addNode('fire', 'Fire', 'MouseLeft')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 cursor-pointer">
+            + Fire
+          </button>
+          <button onClick={() => addNode('scope', 'Scope', 'MouseRight')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + Scope
+          </button>
+          <button onClick={() => addNode('tap', 'Tap', 'KeyG')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
             + Tap
           </button>
-          <button onClick={() => addNode('rapidFire', 'Rapid', 'KeyH')} className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+          <button onClick={() => addNode('rapidFire', 'Rapid', 'KeyH')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
             + RapidFire
           </button>
-          <button onClick={() => addNode('mobaSkill', 'Skill', 'KeyT')} className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
-            + MOBA Skill
+          <button onClick={() => addNode('mobaSkill', 'Skill', 'KeyT')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + MOBA
           </button>
-          <button onClick={() => addNode('swipe', 'Swipe', 'KeyB')} className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
-            + Swipe
+          <button onClick={() => addNode('macro', 'Macro', 'KeyM')} className="px-2 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 cursor-pointer">
+            + Macro
           </button>
           {selectedNode && (
             <>
               <div className="h-5 w-px bg-white/20 mx-1" />
+              <label className="text-[11px] text-slate-300 flex items-center gap-1.5">
+                Size
+                <input
+                  type="range"
+                  min={0.03}
+                  max={0.18}
+                  step={0.005}
+                  value={selectedNode.radius}
+                  onChange={(e) => updateNode(selectedNode.id, { radius: Number(e.target.value) })}
+                  className="w-16"
+                />
+              </label>
               <button
                 onClick={() => setAwaitingKey(true)}
                 className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-400/40 cursor-pointer"
@@ -250,6 +284,12 @@ export function HudOverlayApp() {
             </>
           )}
           <div className="h-5 w-px bg-white/20 mx-1" />
+          <button
+            onClick={resetToDefault}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 text-slate-200 cursor-pointer"
+          >
+            Reset Default
+          </button>
           <button
             onClick={saveAndCloseEditor}
             className="px-4 py-1.5 rounded-lg text-xs font-bold bg-cyan-400 text-slate-950 cursor-pointer"

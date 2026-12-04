@@ -16,7 +16,7 @@ export const DEFAULT_PREFS: AppPreferences = {
   selectedProfileId: 'pubg',
   showHudOverlay: true,
   overlayOpacity: 0.82,
-  autoInstallCompanion: false,
+  autoInstallCompanion: true,
   stream: {
     maxSize: 1280,
     maxFps: 60,
@@ -50,9 +50,9 @@ export const DEFAULT_PREFS: AppPreferences = {
   mic: {
     enabled: true,
     inputDeviceIndex: -1,
-    sampleRate: 16000,
-    gain: 1.6,
-    noiseGateDb: -48,
+    sampleRate: 48000,
+    gain: 2.0,
+    noiseGateDb: -60,
     aiDenoise: true,
     pushToTalk: false,
     pushToTalkKey: 'KeyV',
@@ -83,6 +83,7 @@ interface AppStoreState {
   micTelemetry: MicTelemetry;
   logs: string[];
   toast: string | null;
+  companionStatus: Record<string, 'ready' | 'installing' | 'restricted' | 'idle'>;
 
   setActiveTab: (tab: NavTab) => void;
   setSelectedSerial: (serial: string | null) => void;
@@ -98,6 +99,7 @@ interface AppStoreState {
 
   bootstrap: () => Promise<void>;
   refreshDevices: () => Promise<void>;
+  autoEnsureCompanion: (serial: string, force?: boolean) => Promise<void>;
   startSession: (mode: string) => Promise<void>;
   stopSession: () => Promise<void>;
   savePreferences: (prefs: AppPreferences) => Promise<void>;
@@ -138,6 +140,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
   logs: [],
   toast: null,
+  companionStatus: {},
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   setSelectedSerial: (serial) => set({ selectedSerial: serial }),
@@ -176,8 +179,39 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       const cur = get().selectedSerial;
       const next = cur && devices.some((d) => d.serial === cur) ? cur : devices[0]?.serial ?? null;
       set({ devices, selectedSerial: next });
+      if (get().prefs.autoInstallCompanion) {
+        for (const d of devices) {
+          const st = get().companionStatus[d.serial];
+          if (!st || st === 'idle') {
+            void get().autoEnsureCompanion(d.serial, false);
+          }
+        }
+      }
     } catch (e) {
       get().pushLog(`ADB error: ${String(e)}`);
+    }
+  },
+
+  autoEnsureCompanion: async (serial, force = false) => {
+    const cur = get().companionStatus[serial];
+    if (!force && (cur === 'installing' || cur === 'ready' || cur === 'restricted')) return;
+    set((s) => ({ companionStatus: { ...s.companionStatus, [serial]: 'installing' } }));
+    try {
+      const res = await invoke<string>('ensure_companion', { serial });
+      set((s) => ({ companionStatus: { ...s.companionStatus, [serial]: 'ready' } }));
+      if (res === 'installed') {
+        get().pushLog(`WASD+ Companion v2 installed automatically on ${serial}`);
+        get().showToast('تم تثبيت WASD+ Companion v2 على الهاتف تلقائياً ✓');
+      }
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes('INSTALL_FAILED_USER_RESTRICTED')) {
+        set((s) => ({ companionStatus: { ...s.companionStatus, [serial]: 'restricted' } }));
+        get().pushLog('Xiaomi/Redmi: Enable "Install via USB" in Developer Options for Companion APK.');
+      } else {
+        set((s) => ({ companionStatus: { ...s.companionStatus, [serial]: 'idle' } }));
+        get().pushLog(`Companion check: ${msg}`);
+      }
     }
   },
 

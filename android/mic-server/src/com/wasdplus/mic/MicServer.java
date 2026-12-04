@@ -135,7 +135,8 @@ public final class MicServer {
                 MediaRecorder.AudioSource.CAMCORDER,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                9 // MediaRecorder.AudioSource.UNPROCESSED
+                9, // MediaRecorder.AudioSource.UNPROCESSED
+                10 // MediaRecorder.AudioSource.VOICE_PERFORMANCE
             };
 
             for (int preset : presets) {
@@ -219,7 +220,8 @@ public final class MicServer {
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
                         Thread.sleep(20);
-                        if (System.currentTimeMillis() - lastWriteMs.get() > 80) {
+                        long idleMs = System.currentTimeMillis() - lastWriteMs.get();
+                        if (!clientConnected.get() && idleMs > 250 || idleMs > 600) {
                             synchronized (writeLock) {
                                 trackRef.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
                             }
@@ -253,9 +255,14 @@ public final class MicServer {
                                     if (devType == AudioDeviceInfo.TYPE_REMOTE_SUBMIX) {
                                         submixActive = 1;
                                     }
+                                    boolean sil = false;
+                                    try {
+                                        sil = cfg.isClientSilenced();
+                                    } catch (Throwable ignored2) {
+                                    }
                                     int src = cfg.getClientAudioSource();
                                     if (sources.length() > 0) sources.append(',');
-                                    sources.append(src).append('@').append(devType);
+                                    sources.append(src).append('@').append(devType).append(sil ? "(silenced)" : "(ok)");
                                 }
                             }
                         } catch (Throwable ignored) {

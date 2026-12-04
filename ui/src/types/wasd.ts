@@ -37,6 +37,7 @@ export interface CompanionMicTestResult {
   samples: number;
   devType: number;
   devName: string;
+  silenced?: boolean;
   error: string;
 }
 

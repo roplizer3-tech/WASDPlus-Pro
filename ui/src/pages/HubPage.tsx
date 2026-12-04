@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { motion } from 'framer-motion';
 import {
@@ -24,6 +24,9 @@ export function HubPage() {
     refreshDevices,
     startSession,
     sessionStarting,
+    sessionActive,
+    companionStatus,
+    autoEnsureCompanion,
     prefs,
     profiles,
     savePreferences,
@@ -41,6 +44,14 @@ export function HubPage() {
   const [busyWifi, setBusyWifi] = useState(false);
 
   const selectedDev = devices.find((d) => d.serial === selectedSerial) ?? devices[0] ?? null;
+
+  useEffect(() => {
+    if (sessionActive) return;
+    const id = setInterval(() => {
+      void refreshDevices();
+    }, 3000);
+    return () => clearInterval(id);
+  }, [sessionActive, refreshDevices]);
 
   const handleEnableWifi = async () => {
     if (!selectedDev) return;
@@ -185,6 +196,39 @@ export function HubPage() {
                         <BatteryCharging className="w-3.5 h-3.5" />
                         {dev.batteryLevel >= 0 ? `${dev.batteryLevel}%` : '--'}
                       </span>
+                    </div>
+
+                    <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+                      {companionStatus[dev.serial] === 'ready' || dev.companionInstalled ? (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 font-semibold">
+                          Companion v2 ✓
+                        </span>
+                      ) : companionStatus[dev.serial] === 'installing' ? (
+                        <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 font-semibold animate-pulse">
+                          جاري التثبيت التلقائي...
+                        </span>
+                      ) : companionStatus[dev.serial] === 'restricted' ? (
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void autoEnsureCompanion(dev.serial, true);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 font-semibold underline cursor-pointer"
+                          title="فعّل Install via USB في خيارات المطور واضغط لإعادة المحاولة"
+                        >
+                          فعّل Install via USB ↻
+                        </span>
+                      ) : (
+                        <span
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void autoEnsureCompanion(dev.serial, true);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-white/10 text-slate-300 hover:text-cyan-300 cursor-pointer"
+                        >
+                          تثبيت Companion ↻
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
