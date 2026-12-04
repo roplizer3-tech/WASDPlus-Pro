@@ -250,7 +250,7 @@ pub struct GameAudioPlayer {
     settings: Arc<Mutex<AudioSettings>>,
     eq: Arc<Mutex<EqBank>>,
     decoder: Mutex<Option<OpusState>>,
-    _stream: Option<cpal::Stream>,
+    alive: Arc<AtomicBool>,
 }
 
 impl GameAudioPlayer {
@@ -262,35 +262,63 @@ impl GameAudioPlayer {
 
         let cfg = device.default_output_config()?;
         let out_rate = cfg.sample_rate().0;
-        let out_channels = cfg.channels() as usize;
 
         let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(48000)));
         let eq = Arc::new(Mutex::new(EqBank::new(48000.0, &settings.eq.bands_db)));
         let settings_arc = Arc::new(Mutex::new(settings));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let ring_c = ring.clone();
-        let stream = device.build_output_stream(
-            &cfg.into(),
-            move |data: &mut [f32], _| {
-                let mut q = ring_c.lock();
-                if out_channels == 2 {
-                    for s in data.iter_mut() {
-                        *s = q.pop_front().unwrap_or(0.0);
-                    }
-                } else {
-                    for frame in data.chunks_mut(out_channels) {
-                        let l = q.pop_front().unwrap_or(0.0);
-                        let r = q.pop_front().unwrap_or(l);
-                        for (ci, sample) in frame.iter_mut().enumerate() {
-                            *sample = if ci == 0 { l } else if ci == 1 { r } else { 0.0 };
+        let alive_t = alive.clone();
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        std::thread::Builder::new()
+            .name("wasd-wasapi-out".into())
+            .spawn(move || {
+                let res = (|| -> Result<cpal::Stream> {
+                    let host = cpal::default_host();
+                    let dev = host
+                        .default_output_device()
+                        .ok_or_else(|| anyhow::anyhow!("No default WASAPI output device"))?;
+                    let c = dev.default_output_config()?;
+                    let out_channels = c.channels() as usize;
+                    let stream = dev.build_output_stream(
+                        &c.into(),
+                        move |data: &mut [f32], _| {
+                            let mut q = ring_c.lock();
+                            if out_channels == 2 {
+                                for s in data.iter_mut() {
+                                    *s = q.pop_front().unwrap_or(0.0);
+                                }
+                            } else {
+                                for frame in data.chunks_mut(out_channels) {
+                                    let l = q.pop_front().unwrap_or(0.0);
+                                    let r = q.pop_front().unwrap_or(l);
+                                    for (ci, sample) in frame.iter_mut().enumerate() {
+                                        *sample = if ci == 0 { l } else if ci == 1 { r } else { 0.0 };
+                                    }
+                                }
+                            }
+                        },
+                        |_| {},
+                        None,
+                    )?;
+                    stream.play()?;
+                    Ok(stream)
+                })();
+                match res {
+                    Ok(stream) => {
+                        let _ = init_tx.send(Ok(()));
+                        while alive_t.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(40));
                         }
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
                     }
                 }
-            },
-            |_| {},
-            None,
-        )?;
-        stream.play()?;
+            })?;
+        init_rx.recv()??;
 
         let dec = Self::init_opus(None, out_rate)?;
         Ok(Self {
@@ -298,7 +326,7 @@ impl GameAudioPlayer {
             settings: settings_arc,
             eq,
             decoder: Mutex::new(Some(dec)),
-            _stream: Some(stream),
+            alive,
         })
     }
 
@@ -455,6 +483,7 @@ impl GameAudioPlayer {
 
 impl Drop for GameAudioPlayer {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Some(mut st) = self.decoder.lock().take() {
             Self::free_opus(&mut st);
         }
@@ -469,7 +498,6 @@ pub struct PcMicBridge {
     ptt_held: Arc<AtomicBool>,
     settings: Arc<Mutex<MicSettings>>,
     server_child: Mutex<Option<tokio::process::Child>>,
-    _capture_stream: Option<cpal::Stream>,
 }
 
 impl PcMicBridge {
@@ -541,13 +569,14 @@ impl PcMicBridge {
 
         let settings_arc = Arc::new(Mutex::new(settings.clone()));
         let ptt_held = Arc::new(AtomicBool::new(false));
-        let capture_stream = start_wasapi_mic_capture(
+        start_wasapi_mic_capture(
             &settings,
             rate,
             tcp_arc,
             pc_rms_shared,
             settings_arc.clone(),
             ptt_held.clone(),
+            alive.clone(),
         )?;
 
         Ok(Self {
@@ -558,7 +587,6 @@ impl PcMicBridge {
             ptt_held,
             settings: settings_arc,
             server_child: Mutex::new(Some(child)),
-            _capture_stream: Some(capture_stream),
         })
     }
 
@@ -586,92 +614,113 @@ fn start_wasapi_mic_capture(
     pc_rms_out: Arc<Mutex<f64>>,
     settings: Arc<Mutex<MicSettings>>,
     ptt_held: Arc<AtomicBool>,
-) -> Result<cpal::Stream> {
-    let host = cpal::default_host();
-    let device = if init.input_device_index >= 0 {
-        host.input_devices()?
-            .nth(init.input_device_index as usize)
-            .or_else(|| host.default_input_device())
-    } else {
-        host.default_input_device()
-    }
-    .ok_or_else(|| anyhow::anyhow!("No microphone device available"))?;
-
-    let cfg = device.default_input_config()?;
-    let in_rate = cfg.sample_rate().0;
-    let in_channels = cfg.channels() as usize;
-
-    let mut denoise = DenoiseState::new();
-    let mut ring_48k: Vec<f32> = Vec::with_capacity(2048);
-
-    let stream = device.build_input_stream(
-        &cfg.into(),
-        move |data: &[f32], _| {
-            let s = settings.lock().clone();
-            let ptt = ptt_held.load(Ordering::Relaxed);
-            let muted = !s.enabled || s.muted || (s.push_to_talk && !ptt);
-
-            // Convert interleaved channels to mono
-            let mono_in: Vec<f32> = data
-                .chunks_exact(in_channels)
-                .map(|ch| ch.iter().sum::<f32>() / (in_channels as f32))
-                .collect();
-
-            // Resample to 48kHz for AI RNNoise
-            let resampled_48k = resample_linear(&mono_in, in_rate, 48000);
-            ring_48k.extend(resampled_48k);
-
-            let mut cleaned_48k = Vec::new();
-            let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
-            let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
-
-            while ring_48k.len() >= DenoiseState::FRAME_SIZE {
-                for (i, x) in ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
-                    frame_in[i] = x * 32767.0;
-                }
-                if s.ai_denoise {
-                    denoise.process_frame(&mut frame_out, &frame_in);
+    alive: Arc<AtomicBool>,
+) -> Result<()> {
+    let input_idx = init.input_device_index;
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    std::thread::Builder::new()
+        .name("wasd-wasapi-mic".into())
+        .spawn(move || {
+            let res = (|| -> Result<cpal::Stream> {
+                let host = cpal::default_host();
+                let device = if input_idx >= 0 {
+                    host.input_devices()?
+                        .nth(input_idx as usize)
+                        .or_else(|| host.default_input_device())
                 } else {
-                    frame_out = frame_in;
+                    host.default_input_device()
                 }
-                for y in frame_out {
-                    cleaned_48k.push((y / 32767.0) * s.gain);
+                .ok_or_else(|| anyhow::anyhow!("No microphone device available"))?;
+
+                let cfg = device.default_input_config()?;
+                let in_rate = cfg.sample_rate().0;
+                let in_channels = cfg.channels() as usize;
+
+                let mut denoise = DenoiseState::new();
+                let mut ring_48k: Vec<f32> = Vec::with_capacity(2048);
+
+                let stream = device.build_input_stream(
+                    &cfg.into(),
+                    move |data: &[f32], _| {
+                        let s = settings.lock().clone();
+                        let ptt = ptt_held.load(Ordering::Relaxed);
+                        let muted = !s.enabled || s.muted || (s.push_to_talk && !ptt);
+
+                        let mono_in: Vec<f32> = data
+                            .chunks_exact(in_channels)
+                            .map(|ch| ch.iter().sum::<f32>() / (in_channels as f32))
+                            .collect();
+
+                        let resampled_48k = resample_linear(&mono_in, in_rate, 48000);
+                        ring_48k.extend(resampled_48k);
+
+                        let mut cleaned_48k = Vec::new();
+                        let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
+                        let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
+
+                        while ring_48k.len() >= DenoiseState::FRAME_SIZE {
+                            for (i, x) in ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
+                                frame_in[i] = x * 32767.0;
+                            }
+                            if s.ai_denoise {
+                                denoise.process_frame(&mut frame_out, &frame_in);
+                            } else {
+                                frame_out = frame_in;
+                            }
+                            for y in frame_out {
+                                cleaned_48k.push((y / 32767.0) * s.gain);
+                            }
+                        }
+
+                        if cleaned_48k.is_empty() {
+                            return;
+                        }
+
+                        let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
+                        let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
+                        *pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 2.8).clamp(0.0, 1.0) };
+
+                        let gate_open = !muted && rms >= gate_amp;
+                        let final_mono = if target_rate == 48000 {
+                            cleaned_48k
+                        } else {
+                            resample_linear(&cleaned_48k, 48000, target_rate)
+                        };
+
+                        let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
+                        for sample in final_mono {
+                            let v: i16 = if gate_open {
+                                (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+                            } else {
+                                0
+                            };
+                            pcm_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+
+                        let _ = tcp.lock().write_all(&pcm_bytes);
+                    },
+                    |_| {},
+                    None,
+                )?;
+                stream.play()?;
+                Ok(stream)
+            })();
+
+            match res {
+                Ok(stream) => {
+                    let _ = init_tx.send(Ok(()));
+                    while alive.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
                 }
             }
-
-            if cleaned_48k.is_empty() {
-                return;
-            }
-
-            let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
-            let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
-            *pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 2.8).clamp(0.0, 1.0) };
-
-            let gate_open = !muted && rms >= gate_amp;
-            let final_mono = if target_rate == 48000 {
-                cleaned_48k
-            } else {
-                resample_linear(&cleaned_48k, 48000, target_rate)
-            };
-
-            let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
-            for sample in final_mono {
-                let v: i16 = if gate_open {
-                    (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
-                } else {
-                    0
-                };
-                pcm_bytes.extend_from_slice(&v.to_le_bytes());
-            }
-
-            let _ = tcp.lock().write_all(&pcm_bytes);
-        },
-        |_| {},
-        None,
-    )?;
-
-    stream.play()?;
-    Ok(stream)
+        })?;
+    init_rx.recv()??;
+    Ok(())
 }
 
 pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {

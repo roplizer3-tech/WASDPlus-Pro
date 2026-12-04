@@ -3,6 +3,7 @@ use directories::ProjectDirs;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 use wasd_adb::{AdbClient, AndroidAppEntry, AndroidFileEntry, CompanionMicTestResult, DeviceInfo};
@@ -149,7 +150,7 @@ pub struct AppState {
     keymap: Mutex<Option<KeymapEngine>>,
     recorder: Arc<Mp4Recorder>,
     active_serial: Mutex<Option<String>>,
-    is_hevc: Mutex<bool>,
+    is_hevc: Arc<AtomicBool>,
     screen_off: Mutex<bool>,
     edit_mode: Mutex<bool>,
     last_video_bounds: Mutex<(i32, i32, i32, i32, bool)>,
@@ -187,7 +188,7 @@ impl AppState {
             keymap: Mutex::new(None),
             recorder: Arc::new(Mp4Recorder::new()),
             active_serial: Mutex::new(None),
-            is_hevc: Mutex::new(false),
+            is_hevc: Arc::new(AtomicBool::new(false)),
             screen_off: Mutex::new(false),
             edit_mode: Mutex::new(false),
             last_video_bounds: Mutex::new((0, 0, 960, 540, false)),
@@ -474,7 +475,7 @@ async fn start_session(
                 let _ = app_meta.emit("device-meta", name);
             }),
             on_video_session: Box::new(move |codec_id, w, h| {
-                *hevc_flag.lock() = codec_id == 0x6832_3635;
+                hevc_flag.store(codec_id == 0x6832_3635, Ordering::Relaxed);
                 let _ = surf_cb.init_decoder(codec_id);
                 if let Some(km) = state_for_dim.keymap.lock().as_ref() {
                     km.set_phone_dimensions(w as u16, h as u16);
@@ -723,7 +724,7 @@ fn start_recording(state: State<'_, Arc<AppState>>) -> Result<String, String> {
         .as_ref()
         .map(|s| s.control().dimensions())
         .unwrap_or((1080, 2400));
-    let is_hevc = *state.is_hevc.lock();
+    let is_hevc = state.is_hevc.load(Ordering::Relaxed);
     let has_audio = state.prefs.lock().audio.game_audio_enabled;
     state
         .recorder

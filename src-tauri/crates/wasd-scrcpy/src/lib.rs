@@ -4,7 +4,8 @@ use parking_lot::Mutex;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
+use tokio::sync::mpsc;
 use wasd_adb::AdbClient;
 
 pub const SCRCPY_SERVER_VERSION: &str = "5.0.1";
@@ -258,7 +259,7 @@ pub struct ScrcpyOptions {
 
 #[derive(Clone)]
 pub struct ScrcpyControlHandle {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
     dims: Arc<Mutex<(u16, u16)>>,
     alive: Arc<AtomicBool>,
 }
@@ -377,7 +378,7 @@ impl ScrcpySession {
         let child = adb.spawn_shell(&opts.serial, &cmd_str)?;
 
         let callbacks = Arc::new(callbacks);
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
         let dims = Arc::new(Mutex::new((1080u16, 2400u16)));
         let control = ScrcpyControlHandle {
@@ -520,14 +521,16 @@ impl ScrcpySession {
                 .name("scrcpy-ctrl-tx".into())
                 .spawn(move || {
                     while alive_cw.load(Ordering::Relaxed) {
-                        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        match rx.try_recv() {
                             Ok(pkt) => {
                                 if c_sock.write_all(&pkt).is_err() {
                                     break;
                                 }
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::error::TryRecvError::Empty) => {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(mpsc::error::TryRecvError::Disconnected) => break,
                         }
                     }
                 })?;
