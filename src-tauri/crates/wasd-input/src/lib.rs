@@ -784,7 +784,8 @@ impl KeymapEngine {
                             s.aim_down = false;
                         }
                     } else if has_motion {
-                        if !s.aim_down {
+                        let just_pressed = !s.aim_down;
+                        if just_pressed {
                             s.aim_accum_x = cx as f64;
                             s.aim_accum_y = cy as f64;
                             pkts.extend(Self::touch_down_px(&mut s, active_tag, cx, cy));
@@ -798,7 +799,7 @@ impl KeymapEngine {
                         let min_y = (s.phone_h as f64) * 0.08;
                         let max_y = (s.phone_h as f64) * 0.92;
 
-                        if nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+                        if !just_pressed && (nx < min_x || nx > max_x || ny < min_y || ny > max_y) {
                             // Release old slot alone this tick; acquire alternate slot on next tick (zero collision)
                             pkts.extend(Self::touch_up(&mut s, active_tag));
                             s.aim_down = false;
@@ -807,10 +808,12 @@ impl KeymapEngine {
                             s.carry_dx = sx;
                             s.carry_dy = sy;
                         } else {
-                            s.aim_accum_x = nx;
-                            s.aim_accum_y = ny;
-                            let ix = nx.round() as i32;
-                            let iy = ny.round() as i32;
+                            let fx = nx.clamp(min_x, max_x);
+                            let fy = ny.clamp(min_y, max_y);
+                            s.aim_accum_x = fx;
+                            s.aim_accum_y = fy;
+                            let ix = fx.round() as i32;
+                            let iy = fy.round() as i32;
                             if s.active_positions.get(active_tag).copied() != Some((ix, iy)) {
                                 pkts.extend(Self::touch_move_px(&mut s, active_tag, ix, iy));
                             }
@@ -1405,7 +1408,7 @@ mod tests {
         let mut ticks_after_up = 0;
         for _ in 0..30 {
             let prev = out.lock().len();
-            engine.handle_raw_mouse_delta(150, 0);
+            engine.handle_raw_mouse_delta(80, 0);
             engine.step_tick(8.0);
             let slice = &out.lock()[prev..];
             let has_up = slice.iter().any(|p| p[1] == 1);
