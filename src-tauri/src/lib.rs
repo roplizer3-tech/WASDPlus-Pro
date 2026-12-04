@@ -562,10 +562,12 @@ async fn stop_session_internal(app: &AppHandle, state: &Arc<AppState>) {
     if let Some(vs) = state.video_surface.lock().take() {
         vs.destroy();
     }
-    if let Some(mb) = state.mic_bridge.lock().take() {
+    let mb = state.mic_bridge.lock().take();
+    if let Some(mb) = mb {
         mb.stop().await;
     }
-    if let Some(sc) = state.scrcpy_session.lock().take() {
+    let sc = state.scrcpy_session.lock().take();
+    if let Some(sc) = sc {
         sc.stop().await;
     }
     *state.audio_player.lock() = None;
