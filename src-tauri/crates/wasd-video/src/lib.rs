@@ -238,7 +238,7 @@ impl NativeVideoSurface {
                 h as i32,
                 HWND(parent_hwnd as *mut c_void),
                 None,
-                Some(HINSTANCE(hmod.0)),
+                HINSTANCE(hmod.0),
                 None,
             )?
         };
@@ -1119,7 +1119,7 @@ unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let _ = SetFocus(Some(hwnd));
+            let _ = SetFocus(hwnd);
             if bridge.cursor_locked {
                 if let Some(km) = &bridge.keymap {
                     km.handle_mouse_button("MouseLeft", true);
@@ -1155,7 +1155,7 @@ unsafe extern "system" fn video_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            let _ = SetFocus(Some(hwnd));
+            let _ = SetFocus(hwnd);
             if let Some(km) = &bridge.keymap {
                 km.handle_mouse_button("MouseRight", true);
             }
