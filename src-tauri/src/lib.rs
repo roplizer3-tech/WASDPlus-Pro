@@ -714,7 +714,7 @@ async fn sync_video_bounds(
     width: i32,
     height: i32,
     visible: bool,
-) {
+) -> Result<(), String> {
     *state.last_video_bounds.lock() = (x, y, width, height, visible);
     if let Some(vs) = state.video_surface.lock().as_ref().cloned() {
         let vs_ui = vs.clone();
@@ -747,6 +747,7 @@ async fn sync_video_bounds(
         }
     }
     state.emit_overlay_state(&app);
+    Ok(())
 }
 
 #[tauri::command]
