@@ -11,7 +11,7 @@ use std::time::Instant;
 use wasd_input::KeymapEngine;
 use wasd_scrcpy::{encode_inject_scroll_event, encode_inject_touch_event, ScrcpyControlHandle, TouchAction};
 use windows::core::{s, w, Interface, PCSTR};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     Fxc::D3DCompile, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_TEXTURE2D,
@@ -20,8 +20,21 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Exact FFmpeg 7.1 libavutil/hwcontext_d3d11va.h AVD3D11VADeviceContext layout
+#[repr(C)]
+struct AvD3d11VaDeviceContext {
+    device: *mut c_void,
+    device_context: *mut c_void,
+    video_device: *mut c_void,
+    video_context: *mut c_void,
+    lock: Option<unsafe extern "C" fn(*mut c_void)>,
+    unlock: Option<unsafe extern "C" fn(*mut c_void)>,
+    lock_ctx: *mut c_void,
+}
 
 const HLSL_SOURCE: &str = r#"
 cbuffer ShaderParams : register(b0) {
@@ -225,7 +238,7 @@ impl NativeVideoSurface {
                 h as i32,
                 HWND(parent_hwnd as *mut c_void),
                 None,
-                Some(hmod.into()),
+                Some(HINSTANCE(hmod.0)),
                 None,
             )?
         };
@@ -726,9 +739,9 @@ unsafe fn try_init_d3d11va(s: &mut D3D11EngineInner, codec: *const ff::AVCodec) 
     }
 
     let hw_dev_ctx = (*hw_ref).data as *mut ff::AVHWDeviceContext;
-    let d3d_ctx = (*hw_dev_ctx).hwctx as *mut ff::AVD3D11VADeviceContext;
-    (*d3d_ctx).device = s.device.as_raw() as *mut _;
-    (*d3d_ctx).device_context = s.context.as_raw() as *mut _;
+    let d3d_ctx = (*hw_dev_ctx).hwctx as *mut AvD3d11VaDeviceContext;
+    (*d3d_ctx).device = s.device.as_raw();
+    (*d3d_ctx).device_context = s.context.as_raw();
     std::mem::forget(s.device.clone());
     std::mem::forget(s.context.clone());
 
