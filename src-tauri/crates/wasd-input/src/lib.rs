@@ -492,8 +492,10 @@ impl KeymapEngine {
                     let cy = norm_y(s.phone_h, aim.y);
                     s.aim_accum_x = (cx as f64) + sx;
                     s.aim_accum_y = (cy as f64) + sy;
+                    let ax = s.aim_accum_x.round() as i32;
+                    let ay = s.aim_accum_y.round() as i32;
                     pkts.extend(Self::touch_down_px(&mut s, "aim", cx, cy));
-                    pkts.extend(Self::touch_move_px(&mut s, "aim", s.aim_accum_x.round() as i32, s.aim_accum_y.round() as i32));
+                    pkts.extend(Self::touch_move_px(&mut s, "aim", ax, ay));
                 } else {
                     s.aim_accum_x = nx;
                     s.aim_accum_y = ny;
