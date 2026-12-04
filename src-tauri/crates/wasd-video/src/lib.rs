@@ -252,7 +252,7 @@ impl NativeVideoSurface {
             let pstyle = GetWindowLongPtrW(parent, GWL_STYLE);
             SetWindowLongPtrW(parent, GWL_STYLE, pstyle | (WS_CLIPCHILDREN.0 as isize));
 
-            let h = CreateWindowExW(
+            let hwnd_child = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("WASDPlusVideoHostClass"),
                 w!("WASDPlusVideoSurface"),
@@ -266,8 +266,8 @@ impl NativeVideoSurface {
                 HINSTANCE(hmod.0),
                 None,
             )?;
-            let _ = SetWindowPos(h, Some(HWND_TOP), x, y, w as i32, h as i32, SWP_NOACTIVATE);
-            h
+            let _ = SetWindowPos(hwnd_child, HWND_TOP, x, y, w as i32, h as i32, SWP_NOACTIVATE);
+            hwnd_child
         };
 
         let (device, context) = unsafe { create_d3d11_device()? };
@@ -410,7 +410,7 @@ impl NativeVideoSurface {
         let h = height.max(32);
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
             if self.bridge_ptr != 0 {
                 let bridge = &*(self.bridge_ptr as *const InputBridge);
                 if bridge.cursor_locked {
