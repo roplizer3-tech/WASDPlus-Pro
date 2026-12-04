@@ -211,7 +211,12 @@ public final class MicServer {
                     try {
                         playRecord.startRecording();
                         duplexPlaybackReady = (playRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING);
-                        if (!duplexPlaybackReady) {
+                        if (duplexPlaybackReady) {
+                            AudioDeviceInfo rdev = playRecord.getRoutedDevice();
+                            String pType = rdev != null ? String.valueOf(rdev.getType()) : "null";
+                            String pAddr = rdev != null ? String.valueOf(rdev.getAddress()) : "null";
+                            System.err.println("WASD_PLAY_INFO: routed playDevType=" + pType + " playDevAddr=" + pAddr);
+                        } else {
                             System.err.println("WASD_PLAY_WARN: recState after startRecording=" + playRecord.getRecordingState());
                         }
                     } catch (Throwable t) {
@@ -642,7 +647,8 @@ public final class MicServer {
                     .invoke(ab, MediaRecorder.AudioSource.REMOTE_SUBMIX);
             }
             if (reg != null && !reg.isEmpty()) {
-                AudioAttributes.Builder.class.getMethod("addTag", String.class).invoke(ab, reg);
+                String addrTag = reg.startsWith("addr=") ? reg : ("addr=" + reg);
+                AudioAttributes.Builder.class.getMethod("addTag", String.class).invoke(ab, addrTag);
             }
             AudioAttributes attrs = ab.build();
             int minBuf = AudioRecord.getMinBufferSize(playRate, AudioFormat.CHANNEL_IN_MONO, ENCODING_PCM_16BIT);
