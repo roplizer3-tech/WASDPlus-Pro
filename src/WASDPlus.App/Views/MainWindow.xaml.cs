@@ -10,6 +10,7 @@ using WASDPlus.Core.Input;
 using WASDPlus.Core.Models;
 using WASDPlus.Core.Scrcpy;
 using WASDPlus.Core.Video;
+using TouchAction = WASDPlus.Core.Scrcpy.TouchAction;
 
 namespace WASDPlus.App.Views;
 
@@ -148,16 +149,17 @@ public partial class MainWindow : Window
 
     private async void OnLaunchClick(object sender, RoutedEventArgs e)
     {
-        if (LstDevices.SelectedItem is not DeviceInfo dev)
+        if (LstDevices.SelectedItem is not DeviceInfo selectedDev)
         {
             await RefreshDevicesAsync();
-            dev = LstDevices.SelectedItem as DeviceInfo;
-            if (dev is null)
+            if (LstDevices.SelectedItem is not DeviceInfo refreshedDev)
             {
                 MessageBox.Show("Connect an Android device with USB Debugging enabled first.", "WASD+ Pro");
                 return;
             }
+            selectedDev = refreshedDev;
         }
+        var dev = selectedDev;
 
         BtnLaunch.IsEnabled = false;
         TxtTopStatus.Text = new AppStrings(_prefs.Language).Connecting;
