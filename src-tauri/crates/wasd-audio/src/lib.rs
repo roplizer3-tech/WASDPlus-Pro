@@ -256,8 +256,110 @@ pub struct GameAudioPlayer {
     out_rate: u32,
     settings: Arc<Mutex<AudioSettings>>,
     eq: Arc<Mutex<EqBank>>,
+    pcm_resamplers: Mutex<(LinearResampler, LinearResampler)>,
     decoder: Mutex<Option<OpusState>>,
     alive: Arc<AtomicBool>,
+}
+
+/// Stateful linear resampler that maintains fractional phase across audio chunks.
+pub struct LinearResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    pos: f64,
+    prev: f32,
+    has_prev: bool,
+}
+
+impl LinearResampler {
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(8000),
+            dst_rate: dst_rate.max(8000),
+            pos: 0.0,
+            prev: 0.0,
+            has_prev: false,
+        }
+    }
+
+    pub fn reset_if_changed(&mut self, src_rate: u32, dst_rate: u32) {
+        let s = src_rate.max(8000);
+        let d = dst_rate.max(8000);
+        if self.src_rate != s || self.dst_rate != d {
+            self.src_rate = s;
+            self.dst_rate = d;
+            self.pos = 0.0;
+            self.prev = 0.0;
+            self.has_prev = false;
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        if self.src_rate == self.dst_rate {
+            self.prev = *input.last().unwrap_or(&0.0);
+            self.has_prev = true;
+            return input.to_vec();
+        }
+        if !self.has_prev {
+            self.prev = input[0];
+            self.has_prev = true;
+        }
+        let step = self.src_rate as f64 / self.dst_rate as f64;
+        let len = input.len();
+        let est = ((len as f64) / step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est);
+        let limit = (len - 1) as f64;
+
+        while self.pos < limit {
+            if self.pos < 0.0 {
+                let t = (self.pos + 1.0).clamp(0.0, 1.0) as f32;
+                out.push(self.prev * (1.0 - t) + input[0] * t);
+            } else {
+                let idx = (self.pos as usize).min(len - 2);
+                let t = (self.pos - idx as f64).clamp(0.0, 1.0) as f32;
+                out.push(input[idx] * (1.0 - t) + input[idx + 1] * t);
+            }
+            self.pos += step;
+        }
+
+        self.prev = input[len - 1];
+        self.pos -= len as f64;
+        out
+    }
+}
+
+/// Push interleaved stereo floats while keeping frame alignment and trimming bursts to target_frames.
+pub fn push_stereo_capped(
+    q: &mut VecDeque<f32>,
+    stereo: &[f32],
+    max_frames: usize,
+    target_frames: usize,
+) {
+    if q.len() % 2 != 0 {
+        q.pop_front();
+    }
+    let usable_len = stereo.len() - (stereo.len() % 2);
+    if usable_len == 0 {
+        return;
+    }
+    let s = &stereo[..usable_len];
+    let max_floats = max_frames.max(1) * 2;
+    let target_floats = target_frames.max(1).min(max_frames.max(1)) * 2;
+
+    if q.len() + s.len() > max_floats {
+        if s.len() >= target_floats {
+            q.clear();
+            q.extend(s[s.len() - target_floats..].iter().copied());
+            return;
+        }
+        let keep_q = target_floats.saturating_sub(s.len());
+        let drop_floats = q.len().saturating_sub(keep_q);
+        let drop_even = (drop_floats + (drop_floats % 2)).min(q.len());
+        q.drain(..drop_even);
+    }
+    q.extend(s.iter().copied());
 }
 
 impl GameAudioPlayer {
@@ -271,7 +373,7 @@ impl GameAudioPlayer {
         let out_rate = cfg.sample_rate().0;
 
         let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(48000)));
-        let eq = Arc::new(Mutex::new(EqBank::new(48000.0, &settings.eq.bands_db)));
+        let eq = Arc::new(Mutex::new(EqBank::new(out_rate as f32, &settings.eq.bands_db)));
         let settings_arc = Arc::new(Mutex::new(settings));
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -333,13 +435,17 @@ impl GameAudioPlayer {
             out_rate,
             settings: settings_arc,
             eq,
+            pcm_resamplers: Mutex::new((
+                LinearResampler::new(16000, out_rate),
+                LinearResampler::new(16000, out_rate),
+            )),
             decoder: Mutex::new(Some(dec)),
             alive,
         })
     }
 
     pub fn update_settings(&self, new_settings: AudioSettings) {
-        *self.eq.lock() = EqBank::new(48000.0, &new_settings.eq.bands_db);
+        *self.eq.lock() = EqBank::new(self.out_rate as f32, &new_settings.eq.bands_db);
         *self.settings.lock() = new_settings;
     }
 
@@ -347,12 +453,17 @@ impl GameAudioPlayer {
         if !self.alive.load(Ordering::Relaxed) || bytes.len() < 2 {
             return;
         }
+        let rate = src_rate.max(8000);
         let mut stereo: Vec<f32> = if channels == 1 {
             let mono: Vec<f32> = bytes
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
                 .collect();
-            let res = resample_linear(&mono, src_rate.max(8000), self.out_rate);
+            let res = {
+                let mut resamplers = self.pcm_resamplers.lock();
+                resamplers.0.reset_if_changed(rate, self.out_rate);
+                resamplers.0.process(&mono)
+            };
             let mut st = Vec::with_capacity(res.len() * 2);
             for s in res {
                 st.push(s);
@@ -366,8 +477,12 @@ impl GameAudioPlayer {
                 left.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
                 right.push(i16::from_le_bytes([c[2], c[3]]) as f32 / 32768.0);
             }
-            let rl = resample_linear(&left, src_rate.max(8000), self.out_rate);
-            let rr = resample_linear(&right, src_rate.max(8000), self.out_rate);
+            let (rl, rr) = {
+                let mut resamplers = self.pcm_resamplers.lock();
+                resamplers.0.reset_if_changed(rate, self.out_rate);
+                resamplers.1.reset_if_changed(rate, self.out_rate);
+                (resamplers.0.process(&left), resamplers.1.process(&right))
+            };
             let n = rl.len().min(rr.len());
             let mut st = Vec::with_capacity(n * 2);
             for i in 0..n {
@@ -387,11 +502,9 @@ impl GameAudioPlayer {
             self.eq.lock().process_stereo_interleaved(&mut stereo, s.game_volume);
         }
         let mut q = self.ring.lock();
-        let max_q = (self.out_rate as usize * 2) / 10;
-        while q.len() + stereo.len() > max_q {
-            q.pop_front();
-        }
-        q.extend(stereo);
+        let max_frames = (self.out_rate as usize * 60) / 1000;
+        let target_frames = (self.out_rate as usize * 30) / 1000;
+        push_stereo_capped(&mut q, &stereo, max_frames, target_frames);
     }
 
     fn init_opus(extradata: Option<&[u8]>, out_rate: u32) -> Result<OpusState> {
@@ -509,12 +622,10 @@ impl GameAudioPlayer {
                                 self.eq.lock().process_stereo_interleaved(&mut samples, s.game_volume);
                             }
                             let mut q = self.ring.lock();
-                            // Cap jitter buffer at ~120ms
-                            let max_q = (st.out_rate as usize * 2) / 8;
-                            while q.len() + samples.len() > max_q {
-                                q.pop_front();
-                            }
-                            q.extend(samples);
+                            // Cap jitter buffer at 80ms, trim bursts to 40ms
+                            let max_frames = (st.out_rate as usize * 80) / 1000;
+                            let target_frames = (st.out_rate as usize * 40) / 1000;
+                            push_stereo_capped(&mut q, &samples, max_frames, target_frames);
                         }
                     }
                 }
@@ -708,27 +819,40 @@ impl PcMicBridge {
         let ptt_held = Arc::new(AtomicBool::new(false));
 
         if enable_mic {
-            let mut tcp = TcpStream::connect(("127.0.0.1", local_port))?;
-            tcp.set_nodelay(true)?;
-            let _ = tcp.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-            let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+            let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
             let alive_tcp = alive.clone();
             std::thread::Builder::new()
                 .name("wasd-mic-tcp-tx".into())
                 .spawn(move || {
                     while alive_tcp.load(Ordering::Relaxed) {
-                        match pcm_rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                            Ok(buf) => {
-                                if let Err(e) = tcp.write_all(&buf) {
-                                    if e.kind() != std::io::ErrorKind::TimedOut
-                                        && e.kind() != std::io::ErrorKind::WouldBlock
-                                    {
+                        let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", local_port)) else {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            continue;
+                        };
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_write_timeout(Some(std::time::Duration::from_millis(80)));
+                        while alive_tcp.load(Ordering::Relaxed) {
+                            match pcm_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                                Ok(mut buf) => {
+                                    // Coalesce stale mic frames if a brief stall queued multiple chunks
+                                    let mut latest: Option<Vec<u8>> = None;
+                                    while let Ok(newer) = pcm_rx.try_recv() {
+                                        if let Some(prev) = latest.replace(newer) {
+                                            buf = prev;
+                                        }
+                                    }
+                                    if tcp.write_all(&buf).is_err() {
                                         break;
                                     }
+                                    if let Some(last) = latest {
+                                        if tcp.write_all(&last).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 })?;
@@ -747,22 +871,44 @@ impl PcMicBridge {
         let duplex_playback = duplex_ok && playback_player.is_some();
         if duplex_playback {
             if let (Some(pport), Some(player)) = (play_port, playback_player) {
-                if let Ok(mut ptcp) = TcpStream::connect(("127.0.0.1", pport)) {
-                    let _ = ptcp.set_nodelay(true);
-                    let _ = ptcp.set_read_timeout(Some(std::time::Duration::from_millis(250)));
-                    let alive_rx = alive.clone();
-                    let chunk_bytes = ((play_rate as usize / 50) * (play_ch as usize) * 2).max(640);
-                    std::thread::Builder::new()
-                        .name("wasd-play-tcp-rx".into())
-                        .spawn(move || {
-                            let mut buf = vec![0u8; chunk_bytes];
+                let alive_rx = alive.clone();
+                let frame_bytes = (play_ch as usize).max(1) * 2;
+                std::thread::Builder::new()
+                    .name("wasd-play-tcp-rx".into())
+                    .spawn(move || {
+                        let mut buf = vec![0u8; 16384];
+                        let mut rem: Vec<u8> = Vec::with_capacity(frame_bytes);
+                        while alive_rx.load(Ordering::Relaxed) {
+                            let Ok(mut ptcp) = TcpStream::connect(("127.0.0.1", pport)) else {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                continue;
+                            };
+                            let _ = ptcp.set_nodelay(true);
+                            let _ = ptcp.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                            rem.clear();
                             while alive_rx.load(Ordering::Relaxed) {
                                 match ptcp.read(&mut buf) {
                                     Ok(0) => break,
                                     Ok(n) => {
-                                        let aligned = n - (n % ((play_ch as usize) * 2));
+                                        let data = if rem.is_empty() {
+                                            let aligned = n - (n % frame_bytes);
+                                            if aligned < n {
+                                                rem.extend_from_slice(&buf[aligned..n]);
+                                            }
+                                            if aligned > 0 {
+                                                player.submit_pcm16(&buf[..aligned], play_rate, play_ch);
+                                            }
+                                            continue;
+                                        } else {
+                                            rem.extend_from_slice(&buf[..n]);
+                                            std::mem::take(&mut rem)
+                                        };
+                                        let aligned = data.len() - (data.len() % frame_bytes);
+                                        if aligned < data.len() {
+                                            rem.extend_from_slice(&data[aligned..]);
+                                        }
                                         if aligned > 0 {
-                                            player.submit_pcm16(&buf[..aligned], play_rate, play_ch);
+                                            player.submit_pcm16(&data[..aligned], play_rate, play_ch);
                                         }
                                     }
                                     Err(e)
@@ -771,8 +917,11 @@ impl PcMicBridge {
                                     Err(_) => break,
                                 }
                             }
-                        })?;
-                }
+                            if alive_rx.load(Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            }
+                        }
+                    })?;
             }
         }
 
@@ -817,7 +966,6 @@ impl PcMicBridge {
 }
 
 struct MicPipeline {
-    in_rate: u32,
     in_channels: usize,
     target_rate: u32,
     pcm_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -825,6 +973,8 @@ struct MicPipeline {
     settings: Arc<Mutex<MicSettings>>,
     ptt_held: Arc<AtomicBool>,
     denoise: Box<DenoiseState<'static>>,
+    in_resampler: LinearResampler,
+    out_resampler: LinearResampler,
     ring_48k: Vec<f32>,
     gate_hold_frames: u32,
 }
@@ -843,16 +993,14 @@ impl MicPipeline {
             .map(|ch| ch.iter().sum::<f32>() / (self.in_channels as f32))
             .collect();
 
-        let resampled_48k = resample_linear(&mono_in, self.in_rate, 48000);
+        let resampled_48k = self.in_resampler.process(&mono_in);
         self.ring_48k.extend(resampled_48k);
 
-        let mut cleaned_48k = Vec::new();
         let mut frame_in = [0.0f32; DenoiseState::FRAME_SIZE];
         let mut frame_out = [0.0f32; DenoiseState::FRAME_SIZE];
-        let mut frames_done = 0u32;
+        let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
 
         while self.ring_48k.len() >= DenoiseState::FRAME_SIZE {
-            frames_done += 1;
             for (i, x) in self.ring_48k.drain(..DenoiseState::FRAME_SIZE).enumerate() {
                 // Apply gain BEFORE RNNoise so quiet laptop mics are not treated as noise
                 frame_in[i] = (x * s.gain).clamp(-1.0, 1.0) * 32767.0;
@@ -862,43 +1010,40 @@ impl MicPipeline {
             } else {
                 frame_out = frame_in;
             }
+            let mut frame_norm = Vec::with_capacity(DenoiseState::FRAME_SIZE);
+            let mut sum_sq = 0.0f32;
             for y in frame_out {
-                cleaned_48k.push((y / 32767.0).clamp(-1.0, 1.0));
+                let norm = (y / 32767.0).clamp(-1.0, 1.0);
+                sum_sq += norm * norm;
+                frame_norm.push(norm);
             }
-        }
+            let rms = (sum_sq / DenoiseState::FRAME_SIZE as f32).sqrt();
+            *self.pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 3.0).clamp(0.0, 1.0) };
 
-        if cleaned_48k.is_empty() {
-            return;
-        }
-
-        let gate_amp = 10.0f32.powf(s.noise_gate_db / 20.0);
-        let rms: f32 = (cleaned_48k.iter().map(|x| x * x).sum::<f32>() / cleaned_48k.len() as f32).sqrt();
-        *self.pc_rms_out.lock() = if muted { 0.0 } else { ((rms as f64) * 3.0).clamp(0.0, 1.0) };
-
-        if rms >= gate_amp {
-            self.gate_hold_frames = 25; // ~250ms hold timer
-        } else {
-            self.gate_hold_frames = self.gate_hold_frames.saturating_sub(frames_done.max(1));
-        }
-
-        let gate_open = !muted && self.gate_hold_frames > 0;
-        let final_mono = if self.target_rate == 48000 {
-            cleaned_48k
-        } else {
-            resample_linear(&cleaned_48k, 48000, self.target_rate)
-        };
-
-        let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
-        for sample in final_mono {
-            let v: i16 = if gate_open {
-                (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+            if rms >= gate_amp {
+                self.gate_hold_frames = 25; // ~250ms hold timer (10ms per frame)
             } else {
-                0
-            };
-            pcm_bytes.extend_from_slice(&v.to_le_bytes());
-        }
+                self.gate_hold_frames = self.gate_hold_frames.saturating_sub(1);
+            }
 
-        let _ = self.pcm_tx.try_send(pcm_bytes);
+            let gate_open = !muted && self.gate_hold_frames > 0;
+            let final_mono = if self.target_rate == 48000 {
+                frame_norm
+            } else {
+                self.out_resampler.process(&frame_norm)
+            };
+
+            let mut pcm_bytes = Vec::with_capacity(final_mono.len() * 2);
+            for sample in final_mono {
+                let v: i16 = if gate_open {
+                    (sample * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+                } else {
+                    0
+                };
+                pcm_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = self.pcm_tx.try_send(pcm_bytes);
+        }
     }
 }
 
@@ -999,8 +1144,8 @@ fn start_wasapi_mic_capture(
             let res = (|| -> Result<cpal::Stream> {
                 let device = select_input_device(input_idx)?;
                 let cfg = device.default_input_config()?;
+                let in_rate = cfg.sample_rate().0;
                 let mut pipe = MicPipeline {
-                    in_rate: cfg.sample_rate().0,
                     in_channels: cfg.channels() as usize,
                     target_rate,
                     pcm_tx,
@@ -1008,6 +1153,8 @@ fn start_wasapi_mic_capture(
                     settings,
                     ptt_held,
                     denoise: DenoiseState::new(),
+                    in_resampler: LinearResampler::new(in_rate, 48000),
+                    out_resampler: LinearResampler::new(48000, target_rate),
                     ring_48k: Vec::with_capacity(2048),
                     gate_hold_frames: 0,
                 };
@@ -1081,7 +1228,7 @@ mod tests {
 
     #[test]
     fn parses_mic_stats_line() {
-        let line = "WASD_MIC_STATS connected=1 rxBytes=32640 rxRms=11327 rxPeak=16000 activeRec=1 submixActive=1 audioMode=3 duplexPlay=1 playRms=4200 sources=7@25";
+        let line = "WASD_MIC_STATS connected=1 rxBytes=32640 rxRms=11327 rxPeak=16000 activeRec=1 submixActive=1 audioMode=3 duplexPlay=1 playRms=4200 micQ=1 micDrop=0 playQ=1 playDrop=0 sources=7@25";
         let tel = parse_mic_stats_line(line).unwrap();
         assert!(tel.android_socket_connected);
         assert_eq!(tel.android_rx_bytes, 32640);
@@ -1090,6 +1237,65 @@ mod tests {
         assert!(tel.duplex_playback_active);
         assert_eq!(tel.playback_rx_rms, 4200);
         assert_eq!(tel.active_sources_raw, "7@25");
+    }
+
+    #[test]
+    fn stateful_linear_resampler_preserves_rate_without_drift() {
+        let mut r1 = LinearResampler::new(16000, 48000);
+        let mut total1 = 0usize;
+        for chunk in 0..100 {
+            let inp: Vec<f32> = (0..160)
+                .map(|i| (((chunk * 160 + i) as f32) * 0.05).sin())
+                .collect();
+            let out = r1.process(&inp);
+            assert!(out.iter().all(|v| v.is_finite()));
+            total1 += out.len();
+        }
+        let expected1 = 100 * 160 * 3;
+        assert!(
+            total1.abs_diff(expected1) <= 2,
+            "16k->48k drift too high: got {total1}, expected {expected1}"
+        );
+
+        let mut r2 = LinearResampler::new(44100, 48000);
+        let mut total2 = 0usize;
+        for chunk in 0..100 {
+            let inp: Vec<f32> = (0..441)
+                .map(|i| (((chunk * 441 + i) as f32) * 0.03).sin())
+                .collect();
+            let out = r2.process(&inp);
+            assert!(out.iter().all(|v| v.is_finite()));
+            total2 += out.len();
+        }
+        let expected2 = 100 * 480;
+        assert!(
+            total2.abs_diff(expected2) <= 2,
+            "44.1k->48k drift too high: got {total2}, expected {expected2}"
+        );
+    }
+
+    #[test]
+    fn push_stereo_capped_aligns_frames_and_trims_giant_bursts() {
+        let mut q = VecDeque::new();
+        q.push_back(9.0); // Deliberately misaligned odd sample
+        let small = vec![1.0, -1.0, 2.0, -2.0, 99.0]; // Trailing odd float ignored
+        push_stereo_capped(&mut q, &small, 10, 5);
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![1.0, -1.0, 2.0, -2.0]);
+
+        // Overflow within max_frames keeps newest tail + alignment
+        let extra: Vec<f32> = (1..=8).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        push_stereo_capped(&mut q, &extra, 8, 5);
+        assert_eq!(q.len() % 2, 0);
+        assert!(q.len() <= 10);
+        assert_eq!(q.back().copied(), Some(-8.0));
+
+        // 500ms giant burst trimmed cleanly to target_frames * 2 keeping newest tail
+        let burst: Vec<f32> = (1..=24000).flat_map(|i| [i as f32, -(i as f32)]).collect();
+        push_stereo_capped(&mut q, &burst, 2880, 1440);
+        assert_eq!(q.len(), 1440 * 2);
+        assert_eq!(q.front().copied(), Some((24000 - 1440 + 1) as f32));
+        assert_eq!(q.back().copied(), Some(-24000.0));
     }
 
     #[test]

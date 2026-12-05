@@ -22,6 +22,8 @@ import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -252,9 +254,11 @@ public final class MicServer {
             final AudioRecord playRecRef = playRecord;
             Runtime.getRuntime().addShutdownHook(new Thread(() -> cleanup(audioManager, micPolicyRef, playPolicyRef, trackRef, playRecRef)));
 
-            final int micFrameBytes = (sampleRate / 50) * 2; // 20ms mono 16-bit PCM
+            final int micFrameBytes = (sampleRate / 100) * 2; // 10ms mono 16-bit PCM
             final int playRate = 16000;
-            final int playFrameBytes = (playRate / 50) * 2; // 20ms mono 16-bit PCM @ playRate
+            final int playFrameBytes = (playRate / 100) * 2; // 10ms mono 16-bit PCM @ playRate
+            final int MIC_RING_MAX = 3; // 30ms bounded backlog
+            final int PLAY_RING_MAX = 4; // 40ms bounded backlog
             final AtomicLong lastWriteMs = new AtomicLong(System.currentTimeMillis());
             final AtomicBoolean micConnected = new AtomicBoolean(false);
             final AtomicBoolean playConnected = new AtomicBoolean(false);
@@ -262,24 +266,37 @@ public final class MicServer {
             final AtomicInteger latestRxRms = new AtomicInteger(0);
             final AtomicInteger latestRxPeak = new AtomicInteger(0);
             final AtomicInteger latestPlayRms = new AtomicInteger(0);
-            final Object writeLock = new Object();
+            final ArrayDeque<byte[]> micRing = new ArrayDeque<>(MIC_RING_MAX + 1);
+            final Object micRingLock = new Object();
+            final AtomicLong micDropped = new AtomicLong(0);
 
             if (trackRef != null) {
-                Thread keepAlive = new Thread(() -> {
+                Thread injectorThread = new Thread(() -> {
                     byte[] silence = new byte[micFrameBytes];
                     while (!Thread.currentThread().isInterrupted()) {
                         try {
-                            Thread.sleep(15);
-                            long idleMs = System.currentTimeMillis() - lastWriteMs.get();
-                            // Feed silence within 40ms of any gap so Android 15 AudioIn never hits clock drift/starvation
-                            if ((!micConnected.get() && idleMs >= 20) || idleMs >= 45) {
-                                synchronized (writeLock) {
-                                    trackRef.write(silence, 0, silence.length, AudioTrack.WRITE_BLOCKING);
+                            byte[] frame;
+                            synchronized (micRingLock) {
+                                if (micRing.isEmpty()) {
+                                    micRingLock.wait(8);
                                 }
-                                lastWriteMs.set(System.currentTimeMillis());
-                                if (!micConnected.get() || idleMs >= 120) {
-                                    latestRxRms.set(0);
-                                    latestRxPeak.set(0);
+                                frame = micRing.pollFirst();
+                            }
+                            long idleMs = System.currentTimeMillis() - lastWriteMs.get();
+                            byte[] toWrite = (frame != null) ? frame : silence;
+                            if (frame == null && (!micConnected.get() || idleMs >= 120)) {
+                                latestRxRms.set(0);
+                                latestRxPeak.set(0);
+                            }
+                            long t0 = System.nanoTime();
+                            trackRef.write(toWrite, 0, toWrite.length, AudioTrack.WRITE_BLOCKING);
+                            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                            if (elapsedMs > 80) {
+                                synchronized (micRingLock) {
+                                    while (micRing.size() > 1) {
+                                        micRing.pollFirst();
+                                        micDropped.incrementAndGet();
+                                    }
                                 }
                             }
                         } catch (InterruptedException e) {
@@ -287,22 +304,35 @@ public final class MicServer {
                         } catch (Throwable ignored) {
                         }
                     }
-                }, "wasd-mic-keepalive");
-                keepAlive.setDaemon(true);
-                keepAlive.start();
+                }, "wasd-mic-injector");
+                injectorThread.setDaemon(true);
+                injectorThread.start();
             }
 
             final boolean hasDuplexPlay = duplexPlaybackReady && (playSocketName != null);
             final AtomicReference<OutputStream> playClientOut = new AtomicReference<>(null);
             final AtomicReference<LocalSocket> playClientSock = new AtomicReference<>(null);
             final Object playSockLock = new Object();
+            final ArrayDeque<byte[]> playRing = new ArrayDeque<>(PLAY_RING_MAX + 1);
+            final Object playRingLock = new Object();
+            final AtomicLong playDropped = new AtomicLong(0);
+            LocalServerSocket playServerSocket = null;
 
             if (hasDuplexPlay) {
-                final String pSockName = playSocketName;
+                playServerSocket = new LocalServerSocket(playSocketName);
+                final LocalServerSocket boundPlayServer = playServerSocket;
                 Thread playAcceptThread = new Thread(() -> {
-                    try (LocalServerSocket pServer = new LocalServerSocket(pSockName)) {
+                    try {
                         while (!Thread.currentThread().isInterrupted()) {
-                            LocalSocket client = pServer.accept();
+                            LocalSocket client = boundPlayServer.accept();
+                            try {
+                                client.setSendBufferSize(8192);
+                            } catch (Throwable ignored) {
+                            }
+                            synchronized (playRingLock) {
+                                playRing.clear();
+                                playRingLock.notifyAll();
+                            }
                             synchronized (playSockLock) {
                                 LocalSocket old = playClientSock.getAndSet(client);
                                 if (old != null) {
@@ -321,7 +351,9 @@ public final class MicServer {
                             }
                         }
                     } catch (Throwable err) {
-                        System.err.println("WASD_PLAY_SERVER_ERR: " + err.getMessage());
+                        if (!Thread.currentThread().isInterrupted()) {
+                            System.err.println("WASD_PLAY_SERVER_ERR: " + err.getMessage());
+                        }
                     }
                 }, "wasd-play-server");
                 playAcceptThread.setDaemon(true);
@@ -333,14 +365,51 @@ public final class MicServer {
                         try {
                             int n = playRecRef.read(pcm, 0, pcm.length, AudioRecord.READ_BLOCKING);
                             if (n <= 0) {
-                                Thread.sleep(5);
+                                Thread.sleep(4);
                                 continue;
                             }
                             updatePcmStats(pcm, n, latestPlayRms, null);
+                            if (playConnected.get()) {
+                                byte[] copy = Arrays.copyOf(pcm, n);
+                                synchronized (playRingLock) {
+                                    while (playRing.size() >= PLAY_RING_MAX) {
+                                        playRing.pollFirst();
+                                        playDropped.incrementAndGet();
+                                    }
+                                    playRing.addLast(copy);
+                                    playRingLock.notify();
+                                }
+                            }
+                        } catch (InterruptedException e) {
+                            break;
+                        } catch (Throwable err) {
+                            System.err.println("WASD_PLAY_READ_WARN: " + err.getMessage());
+                            try {
+                                Thread.sleep(20);
+                            } catch (InterruptedException ie) {
+                                break;
+                            }
+                        }
+                    }
+                }, "wasd-play-reader");
+                playReadThread.setDaemon(true);
+                playReadThread.start();
+
+                Thread playWriteThread = new Thread(() -> {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try {
+                            byte[] frame;
+                            synchronized (playRingLock) {
+                                while (playRing.isEmpty()) {
+                                    playRingLock.wait(25);
+                                }
+                                frame = playRing.pollFirst();
+                            }
+                            if (frame == null) continue;
                             OutputStream out = playClientOut.get();
                             if (out != null) {
                                 try {
-                                    out.write(pcm, 0, n);
+                                    out.write(frame, 0, frame.length);
                                 } catch (Throwable writeErr) {
                                     synchronized (playSockLock) {
                                         if (playClientOut.get() == out) {
@@ -359,18 +428,12 @@ public final class MicServer {
                             }
                         } catch (InterruptedException e) {
                             break;
-                        } catch (Throwable err) {
-                            System.err.println("WASD_PLAY_READ_WARN: " + err.getMessage());
-                            try {
-                                Thread.sleep(20);
-                            } catch (InterruptedException ie) {
-                                break;
-                            }
+                        } catch (Throwable ignored) {
                         }
                     }
-                }, "wasd-play-reader");
-                playReadThread.setDaemon(true);
-                playReadThread.start();
+                }, "wasd-play-writer");
+                playWriteThread.setDaemon(true);
+                playWriteThread.start();
             }
 
             final boolean finalDuplexPlay = hasDuplexPlay;
@@ -409,6 +472,14 @@ public final class MicServer {
                         } catch (Throwable ignored) {
                         }
                         if (sources.length() == 0) sources.append("none");
+                        int micQ;
+                        synchronized (micRingLock) {
+                            micQ = micRing.size();
+                        }
+                        int playQ;
+                        synchronized (playRingLock) {
+                            playQ = playRing.size();
+                        }
                         System.out.println(
                             "WASD_MIC_STATS connected=" + (micConnected.get() ? 1 : 0)
                             + " rxBytes=" + totalRxBytes.get()
@@ -420,6 +491,10 @@ public final class MicServer {
                             + " duplexPlay=" + (finalDuplexPlay ? 1 : 0)
                             + " playConnected=" + (playConnected.get() ? 1 : 0)
                             + " playRms=" + latestPlayRms.get()
+                            + " micQ=" + micQ
+                            + " micDrop=" + micDropped.get()
+                            + " playQ=" + playQ
+                            + " playDrop=" + playDropped.get()
                             + " sources=" + sources
                         );
                         System.out.flush();
@@ -432,40 +507,65 @@ public final class MicServer {
             telemetry.setDaemon(true);
             telemetry.start();
 
-            if (micSocketName != null && trackRef != null) {
-                try (LocalServerSocket serverSocket = new LocalServerSocket(micSocketName)) {
-                    System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
-                    System.out.flush();
+            try {
+                if (micSocketName != null && trackRef != null) {
+                    try (LocalServerSocket serverSocket = new LocalServerSocket(micSocketName)) {
+                        System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
+                        System.out.flush();
 
-                    while (true) {
-                        try (LocalSocket client = serverSocket.accept()) {
-                            micConnected.set(true);
-                            InputStream in = client.getInputStream();
-                            byte[] pcm = new byte[micFrameBytes];
-                            while (true) {
-                                int read = readFullyOrEof(in, pcm);
-                                if (read <= 0) break;
-                                synchronized (writeLock) {
-                                    trackRef.write(pcm, 0, read, AudioTrack.WRITE_BLOCKING);
+                        while (true) {
+                            try (LocalSocket client = serverSocket.accept()) {
+                                try {
+                                    client.setReceiveBufferSize(8192);
+                                } catch (Throwable ignored) {
                                 }
-                                lastWriteMs.set(System.currentTimeMillis());
-                                totalRxBytes.addAndGet(read);
-                                updatePcmStats(pcm, read, latestRxRms, latestRxPeak);
+                                synchronized (micRingLock) {
+                                    micRing.clear();
+                                }
+                                micConnected.set(true);
+                                InputStream in = client.getInputStream();
+                                byte[] pcm = new byte[micFrameBytes];
+                                while (true) {
+                                    int read = readFullyOrEof(in, pcm);
+                                    if (read <= 0) break;
+                                    byte[] frameCopy = Arrays.copyOf(pcm, read);
+                                    synchronized (micRingLock) {
+                                        while (micRing.size() >= MIC_RING_MAX) {
+                                            micRing.pollFirst();
+                                            micDropped.incrementAndGet();
+                                        }
+                                        micRing.addLast(frameCopy);
+                                        micRingLock.notify();
+                                    }
+                                    lastWriteMs.set(System.currentTimeMillis());
+                                    totalRxBytes.addAndGet(read);
+                                    updatePcmStats(frameCopy, read, latestRxRms, latestRxPeak);
+                                }
+                            } catch (Throwable clientErr) {
+                                System.err.println("WASD_MIC_CLIENT_WARN: " + clientErr.getMessage());
+                            } finally {
+                                micConnected.set(false);
+                                synchronized (micRingLock) {
+                                    micRing.clear();
+                                }
+                                latestRxRms.set(0);
+                                latestRxPeak.set(0);
                             }
-                        } catch (Throwable clientErr) {
-                            System.err.println("WASD_MIC_CLIENT_WARN: " + clientErr.getMessage());
-                        } finally {
-                            micConnected.set(false);
-                            latestRxRms.set(0);
-                            latestRxPeak.set(0);
                         }
                     }
+                } else {
+                    System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
+                    System.out.flush();
+                    while (true) {
+                        Thread.sleep(1000);
+                    }
                 }
-            } else {
-                System.out.println("WASD_MIC_READY sampleRate=" + sampleRate + " duplexPlayback=" + (hasDuplexPlay ? 1 : 0) + " playRate=" + playRate + " playCh=1");
-                System.out.flush();
-                while (true) {
-                    Thread.sleep(1000);
+            } finally {
+                if (playServerSocket != null) {
+                    try {
+                        playServerSocket.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -654,7 +754,7 @@ public final class MicServer {
             int minBuf = AudioRecord.getMinBufferSize(playRate, AudioFormat.CHANNEL_IN_MONO, ENCODING_PCM_16BIT);
             AudioRecord.Builder rb = new AudioRecord.Builder()
                 .setAudioFormat(recFmt)
-                .setBufferSizeInBytes(Math.max(minBuf * 4, 16384));
+                .setBufferSizeInBytes(Math.max(minBuf * 2, 2560));
             AudioRecord.Builder.class.getMethod("setAudioAttributes", AudioAttributes.class).invoke(rb, attrs);
             if (Build.VERSION.SDK_INT >= 31) {
                 rb.setContext(shellCtx);
