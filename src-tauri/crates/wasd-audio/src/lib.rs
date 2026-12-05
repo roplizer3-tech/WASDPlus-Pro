@@ -1242,35 +1242,62 @@ mod tests {
     #[test]
     fn stateful_linear_resampler_preserves_rate_without_drift() {
         let mut r1 = LinearResampler::new(16000, 48000);
-        let mut total1 = 0usize;
+        let mut batch1 = 0usize;
         for chunk in 0..100 {
             let inp: Vec<f32> = (0..160)
                 .map(|i| (((chunk * 160 + i) as f32) * 0.05).sin())
                 .collect();
             let out = r1.process(&inp);
             assert!(out.iter().all(|v| v.is_finite()));
-            total1 += out.len();
+            batch1 += out.len();
         }
         let expected1 = 100 * 160 * 3;
+        // 1-input-sample causal lookahead holds at most ceil(dst/src) = 3 output samples on first batch
         assert!(
-            total1.abs_diff(expected1) <= 2,
-            "16k->48k drift too high: got {total1}, expected {expected1}"
+            batch1.abs_diff(expected1) <= 4,
+            "16k->48k initial batch out of range: got {batch1}, expected {expected1}"
+        );
+        let mut batch1_next = 0usize;
+        for chunk in 100..200 {
+            let inp: Vec<f32> = (0..160)
+                .map(|i| (((chunk * 160 + i) as f32) * 0.05).sin())
+                .collect();
+            let out = r1.process(&inp);
+            assert!(out.iter().all(|v| v.is_finite()));
+            batch1_next += out.len();
+        }
+        assert!(
+            batch1_next.abs_diff(expected1) <= 1,
+            "16k->48k steady-state drift detected: got {batch1_next}, expected {expected1}"
         );
 
         let mut r2 = LinearResampler::new(44100, 48000);
-        let mut total2 = 0usize;
+        let mut batch2 = 0usize;
         for chunk in 0..100 {
             let inp: Vec<f32> = (0..441)
                 .map(|i| (((chunk * 441 + i) as f32) * 0.03).sin())
                 .collect();
             let out = r2.process(&inp);
             assert!(out.iter().all(|v| v.is_finite()));
-            total2 += out.len();
+            batch2 += out.len();
         }
         let expected2 = 100 * 480;
         assert!(
-            total2.abs_diff(expected2) <= 2,
-            "44.1k->48k drift too high: got {total2}, expected {expected2}"
+            batch2.abs_diff(expected2) <= 2,
+            "44.1k->48k initial batch out of range: got {batch2}, expected {expected2}"
+        );
+        let mut batch2_next = 0usize;
+        for chunk in 100..200 {
+            let inp: Vec<f32> = (0..441)
+                .map(|i| (((chunk * 441 + i) as f32) * 0.03).sin())
+                .collect();
+            let out = r2.process(&inp);
+            assert!(out.iter().all(|v| v.is_finite()));
+            batch2_next += out.len();
+        }
+        assert!(
+            batch2_next.abs_diff(expected2) <= 1,
+            "44.1k->48k steady-state drift detected: got {batch2_next}, expected {expected2}"
         );
     }
 
